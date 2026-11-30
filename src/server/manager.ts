@@ -108,7 +108,7 @@ async function initServerContext(config?: ISRConfig): Promise<ServerContext> {
 
   // 仅应用前置中间件（安全 / 压缩 / Body 解析）
   // Vite / 静态资源中间件将在 setupRoutes 之后挂载，确保 ops 路由能先于 Vite 匹配
-  applyBaseMiddlewaresWithOptions(serverContext);
+  applyBaseMiddlewaresWithOptions(serverContext, undefined, config?.server.frameOrigins);
 
   // 详见 src/context/createServerRequestContext.ts —— 三个 ID 的生成 + anonId
   // cookie 缺失检测都收口在这一处。

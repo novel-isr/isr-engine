@@ -517,6 +517,8 @@ export interface ISRConfig {
   revalidate: number;
 
   server: {
+    /** Exact HTTPS origins that may be embedded in frames. Defaults to same-origin frames only. */
+    frameOrigins?: readonly string[];
     /**
      * Express trust proxy policy. Defaults to false: ignore forwarded protocol/IP.
      * Behind a proxy, explicitly configure trusted addresses/CIDRs (e.g. 'loopback').

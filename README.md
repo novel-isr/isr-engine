@@ -120,6 +120,8 @@ NODE_ENV=production npm run start    # 从应用根目录启动生产服务
 
 TTL 与 SWR 单位为秒。`routes` 控制渲染策略；页面路由可使用 `isr-engine/runtime` 的 `defineRoutes` 统一声明。渲染异常的 `csr-shell` 是自动恢复策略；origin 进程不可用时的切换需在反向代理/CDN 配置。
 
+动态路由匹配成功，但可确认对应资源不存在时，可在页面的 `seo({ markNotFound })` 中调用 `markNotFound()`。引擎返回 HTTP 404，页面组件渲染该路由的缺失状态。
+
 - 未配置 `runtime.redis.url/host` 时使用进程内存缓存，重启即清空，各实例独立。
 - 显式配置 Redis 后启用远端版本校验和跨实例失效广播，需保留可选依赖 `ioredis`；Redis 连接只读取配置，须如示例显式接入环境变量。多实例共享相同应用的前缀与频道，不同应用/环境使用独立命名空间。
 - 登录态、权限相关或个性化页面应配置为 `ssr`，并在业务层验证身份。请求 hooks 与缓存标签不提供访问控制，也不会自动按用户隔离页面。
@@ -147,6 +149,8 @@ TTL 与 SWR 单位为秒。`routes` 控制渲染策略；页面路由可使用 `
 ## 运维与部署
 
 部署保留完整 `dist/`、应用依赖及 `ssr.config.*`；配置编译需要应用根目录可写的 `.isr-cache/`。容器按需设置 `HOST=0.0.0.0`，反向代理后显式配置 `server.trustProxy` 的可信来源。
+
+`server.frameOrigins` 可在 Node 的 CSP `frame-src` 中增加明确的 HTTPS 来源，例如 `['https://demo.example']`。默认只允许同源框架。对站点自身的嵌入限制 `frame-ancestors` 及脚本权限沿用默认策略。
 
 `/health` 默认公开。生产 `/metrics` 默认关闭；非公开 metrics/inventory 未配置 `server.ops.authToken` 会自动关闭。启用后通过 `Authorization: Bearer <token>` 或配置的 token header 访问；设为 `public: true` 会绕过 token 校验。
 

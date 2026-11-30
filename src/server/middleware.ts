@@ -9,6 +9,7 @@ import express, { type RequestHandler, type Request, type Response } from 'expre
 import compression from 'compression';
 import helmet from 'helmet';
 import type { ServerContext } from './types';
+import { resolveFrameOrigins } from '../config/resolveFrameOrigins';
 
 /** 用于在 res.locals 上挂 CSP nonce 的 key (Lighthouse csp-xss 审计需要) */
 export const CSP_NONCE_LOCAL = 'cspNonce';
@@ -98,12 +99,15 @@ const PROD_CSP_BASE = {
  */
 export function createSecurityMiddleware(
   isDev: boolean,
-  extraConnectSrc: string[] = []
+  extraConnectSrc: string[] = [],
+  frameOrigins?: readonly string[]
 ): RequestHandler {
+  const allowedFrameOrigins = resolveFrameOrigins(frameOrigins);
   if (isDev) {
     const directives = {
       ...DEV_CSP,
       connectSrc: [...DEV_CSP.connectSrc, ...extraConnectSrc],
+      frameSrc: [...DEV_CSP.frameSrc, ...allowedFrameOrigins],
     };
     return helmet({
       contentSecurityPolicy: { directives },
@@ -122,6 +126,7 @@ export function createSecurityMiddleware(
   const directives = {
     ...PROD_CSP_BASE,
     connectSrc: [...PROD_CSP_BASE.connectSrc, ...extraConnectSrc],
+    frameSrc: [...PROD_CSP_BASE.frameSrc, ...allowedFrameOrigins],
     // script-src: 'self' + 每请求 nonce + 'strict-dynamic'（让 nonce 信任传递给动态加载的脚本）
     //              + 'unsafe-inline' 作 CSP2 回退（CSP3 浏览器看到 nonce 会忽略它）
     scriptSrc: ["'self'", nonceFn, "'strict-dynamic'", "'unsafe-inline'"],
@@ -237,12 +242,13 @@ export function applyBaseMiddlewaresWithOptions(
     enabled?: boolean;
     threshold?: number;
     level?: number;
-  } = {}
+  } = {},
+  frameOrigins?: readonly string[]
 ): void {
   const { requestHandler, isDev } = ctx;
 
   requestHandler.disable('x-powered-by');
-  requestHandler.use(createSecurityMiddleware(isDev));
+  requestHandler.use(createSecurityMiddleware(isDev, [], frameOrigins));
   if (!isDev && compressionOptions.enabled !== false) {
     requestHandler.use(
       createCompressionMiddleware({

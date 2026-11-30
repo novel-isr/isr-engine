@@ -265,7 +265,7 @@ export async function createProductionRuntime(
     // React 自动给所有内联 script (RSC payload / bootstrap) 打 nonce 属性。
     // CSP connect-src 自动加入用户配置的服务 origin（让 CSR-fallback / 业务 fetch 不被挡）
     app.use(createCspNonceMiddleware());
-    app.use(createSecurityMiddleware(false, extraConnectSrc));
+    app.use(createSecurityMiddleware(false, extraConnectSrc, config.server.frameOrigins));
     app.use(createCompressionMiddleware());
     mountContentRevalidationRoute(app, opsConfig);
     app.use(createProductionJsonMiddleware());

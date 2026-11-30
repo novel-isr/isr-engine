@@ -88,6 +88,8 @@ export interface DefinedRoutes {
 
 export interface PageSeoContext extends PageProps {
   url: URL;
+  /** Return HTTP 404 while rendering the matched page's missing-resource state. */
+  markNotFound(): void;
 }
 
 export type PageSeoExport =
@@ -221,13 +223,17 @@ export async function resolvePageRoute(
   const pathname = trimTrailingSlashes(url.pathname) || '/';
   const matched = matchRegisteredRoute(pathname, routes, includeUnambiguousFallback);
   if (!matched) return { notFound: false, seoMeta: null };
+  let notFound = matched.notFound === true;
   const seoMeta = await loadPageSeo(matched.page.ref, {
     url,
     pathname,
     searchParams: url.searchParams,
     params: matched.params,
+    markNotFound: () => {
+      notFound = true;
+    },
   });
-  return { notFound: matched.notFound === true, seoMeta };
+  return { notFound, seoMeta };
 }
 
 export async function resolvePageSeoMeta(url: URL): Promise<PageSeoMeta | null> {

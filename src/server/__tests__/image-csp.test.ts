@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Request, Response } from 'express';
 import { createSecurityMiddleware } from '../middleware';
 
-function policy(isDev: boolean): Map<string, string[]> {
+function policy(isDev: boolean, frameOrigins?: readonly string[]): Map<string, string[]> {
   const headers = new Map<string, string>();
   const res = {
     locals: { cspNonce: 'test-nonce' },
@@ -10,7 +10,11 @@ function policy(isDev: boolean): Map<string, string[]> {
     getHeader: (name: string) => headers.get(name.toLowerCase()),
     removeHeader: (name: string) => headers.delete(name.toLowerCase()),
   };
-  createSecurityMiddleware(isDev)({} as Request, res as unknown as Response, () => {});
+  createSecurityMiddleware(isDev, [], frameOrigins)(
+    {} as Request,
+    res as unknown as Response,
+    () => {}
+  );
   return new Map(
     headers
       .get('content-security-policy')!
@@ -51,5 +55,28 @@ describe('image Content Security Policy', () => {
       expect(policy(isDev).get('object-src')).toEqual(["'none'"]);
       expect(policy(isDev).get('default-src')).toEqual(["'self'"]);
     }
+  });
+
+  it.each([true, false])(
+    'permits only explicitly configured HTTPS frame origins (dev=%s)',
+    isDev => {
+      expect(policy(isDev).get('frame-src')).toEqual(["'self'"]);
+      const csp = policy(isDev, ['https://demo.example', 'https://demo.example/']);
+      expect(csp.get('frame-src')).toEqual(["'self'", 'https://demo.example']);
+      expect(csp.get('frame-ancestors')).toEqual(policy(isDev).get('frame-ancestors'));
+      expect(csp.get('object-src')).toEqual(["'none'"]);
+    }
+  );
+
+  it.each([
+    'http://demo.example',
+    'https://*.example',
+    'https://demo.example/path',
+    'https://demo.example?test',
+    'https://demo.example#test',
+    'https://user@demo.example',
+    'https://demo.example;frame-ancestors\x20*',
+  ])('rejects invalid frame origin %s', origin => {
+    expect(() => policy(false, [origin])).toThrow('server.frameOrigins');
   });
 });
