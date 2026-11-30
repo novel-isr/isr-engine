@@ -18,6 +18,8 @@ dist/
 └── ssr/           SSR HTML 转换 bundle
 ```
 
+如果站点启用了 A/B 实验，且所有预渲染页面及其布局在各实验变体下都相同，可以在 `ssr.config.ts` 中设置 `ssg.experimentIndependent: true`。生产服务会在各变体的缓存首次填充时使用对应页面的静态 HTML。动态渲染继续按变体分桶，缓存失效后按运行时内容重新生成。
+
 ## 启动
 
 ```bash

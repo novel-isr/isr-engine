@@ -657,6 +657,7 @@ export function createIsrCacheHandler(
       l2ReadTimeoutMs,
       bgTimeoutMs,
       variantIsolation,
+      experimentIndependentStaticSeed: config?.ssg?.experimentIndependent === true,
       variantCookieName,
       i18n: config?.runtime?.i18n,
       hostIsolation,
@@ -880,6 +881,7 @@ interface HandleContext {
   l2ReadTimeoutMs: number;
   bgTimeoutMs: number;
   variantIsolation: boolean;
+  experimentIndependentStaticSeed: boolean;
   variantCookieName: string;
   i18n?: I18nConfig;
   hostIsolation: boolean;
@@ -1076,8 +1078,12 @@ async function handleRequest(
     (!ctx.staticSeedInfo || ctx.staticSeedInfo(logicalPath)) &&
     !url.includes('?') &&
     !url.endsWith(RSC_URL_POSTFIX) &&
-    !ctx.variantIsolation &&
-    !ctx.hostIsolation
+    !ctx.hostIsolation &&
+    (!ctx.variantIsolation ||
+      (ctx.experimentIndependentStaticSeed &&
+        // Only server assignments and the default bucket may create seed markers.
+        (Object.keys(getRequestContext()?.experiments ?? {}).length > 0 ||
+          !readCookie(req, ctx.variantCookieName))))
   ) {
     let seedTask = ctx.seeded.get(cacheKey);
     const leader = !seedTask;

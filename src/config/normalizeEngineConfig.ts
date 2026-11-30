@@ -59,6 +59,11 @@ export function normalizeEngineConfig(config: ISRConfig): ISRConfig {
   if (!Array.isArray(config.ssg.routes) && typeof config.ssg.routes !== 'function')
     throw new TypeError('ssr.config.ts ssg.routes must be an array or a route discovery function');
   if (Array.isArray(config.ssg.routes)) assertDistinctHtmlRouteIdentities(config.ssg.routes);
+  if (
+    config.ssg.experimentIndependent !== undefined &&
+    typeof config.ssg.experimentIndependent !== 'boolean'
+  )
+    throw new TypeError('ssr.config.ts ssg.experimentIndependent must be a boolean');
 
   return {
     ...config,

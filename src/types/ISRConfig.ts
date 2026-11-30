@@ -576,6 +576,13 @@ export interface ISRConfig {
   ssg: {
     /** 显式 SSG 路由列表（可选，优先级高于 routes 中 mode=ssg 的条目） */
     routes: readonly string[] | (() => readonly string[] | Promise<readonly string[]>);
+    /**
+     * Serve prebuilt HTML when A/B isolation is enabled. Set this only when every
+     * pre-rendered route, including its layout, renders identically across experiment
+     * variants. Runtime rendering still uses the normal variant cache keys.
+     * @default false
+     */
+    experimentIndependent?: boolean;
     /** 并发度，默认 3 */
     concurrent: number;
     /** 单页请求超时毫秒，默认 30_000；防 hang 拖死整个 build */

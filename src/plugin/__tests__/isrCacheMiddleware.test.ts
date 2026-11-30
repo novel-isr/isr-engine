@@ -22,6 +22,7 @@ import {
 import { createMemoryCacheStore, type IsrCacheStore, type IsrCachedEntry } from '../isrCacheStore';
 import { l2ReadTimeoutsTotal } from '../../metrics/PromMetrics';
 import { revalidatePath } from '../../rsc/revalidate';
+import { requestContext } from '../../context/RequestContext';
 
 /** 下游渲染器契约 —— 每次请求返回的响应由调用方指定 */
 type RenderFn = (req: IncomingMessage, res: ServerResponse) => void;
@@ -35,7 +36,8 @@ interface TestFixture {
 
 async function startFixture(
   options: IsrCacheMiddlewareOptions = {},
-  configOverride?: Record<string, unknown>
+  configOverride?: Record<string, unknown>,
+  runRequest: (req: IncomingMessage, handler: () => void) => void = (_req, handler) => handler()
 ): Promise<TestFixture> {
   const handler = createIsrCacheHandler(
     configOverride ?? { renderMode: 'isr', revalidate: 3600 },
@@ -49,7 +51,7 @@ async function startFixture(
     },
   };
   const server = http.createServer((req, res) => {
-    handler(req, res, () => renderImpl.current(req, res));
+    runRequest(req, () => handler(req, res, () => renderImpl.current(req, res)));
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -1043,6 +1045,85 @@ it('seeds immutable SSG once, regenerates into the shared cache and obeys config
     await teardown(fx);
   }
 });
+
+it.each([
+  { experimentIndependent: undefined, expectedBody: '<html>default</html>' },
+  { experimentIndependent: false, expectedBody: '<html>default</html>' },
+  { experimentIndependent: true, expectedBody: '<html>build</html>' },
+])(
+  'serves a build seed in each A/B cache bucket only with explicit SSG opt-in ($experimentIndependent)',
+  async ({ experimentIndependent, expectedBody }) => {
+    const generatedAt = Date.now();
+    const seed = vi.fn(async () => ({
+      body: Buffer.from('<html>build</html>'),
+      statusCode: 200,
+      contentType: 'text/html',
+      headers: { 'content-type': 'text/html', 'x-served-by': 'ssg-static' },
+      storedAt: generatedAt,
+      expiresAt: 0,
+      hardExpiresAt: 0,
+      tags: [],
+    }));
+    const fx = await startFixture(
+      {
+        staticSeed: seed,
+        staticSeedInfo: pathname => (pathname === '/zh-CN/about' ? { generatedAt } : undefined),
+      },
+      {
+        renderMode: 'isr',
+        revalidate: 3600,
+        routes: { '/zh-CN/about': 'ssg' },
+        runtime: { experiments: { hero: { variants: ['v1', 'v2'], weights: [50, 50] } } },
+        ssg: { routes: ['/zh-CN/about'], experimentIndependent },
+      },
+      (req, handler) => {
+        const variant = req.headers['x-test-variant'];
+        requestContext.run(
+          {
+            traceId: 'test',
+            requestId: 'test',
+            anonId: 'test',
+            experiments: typeof variant === 'string' ? { hero: variant } : {},
+          },
+          handler
+        );
+      }
+    );
+    try {
+      const about = `${fx.baseUrl}/zh-CN/about`;
+      const variantA = { 'x-test-variant': 'v1' };
+      const variantB = { 'x-test-variant': 'v2' };
+      const first = await httpGet(about, variantA);
+      const second = await httpGet(about, variantB);
+      expect(first.body).toBe(expectedBody);
+      expect(second.body).toBe(expectedBody);
+      expect(first.cacheKey).toMatch(/\|v=/);
+      expect(second.cacheKey).not.toBe(first.cacheKey);
+      expect((await httpGet(about)).body).toBe(expectedBody);
+      const legacy = await httpGet(about, { cookie: 'ab=untrusted' });
+      expect(legacy.body).toBe('<html>default</html>');
+      expect(legacy.cacheKey).toMatch(/\|v=/);
+      expect(seed).toHaveBeenCalledTimes(experimentIndependent ? 3 : 0);
+
+      const homeA = await httpGet(`${fx.baseUrl}/zh-CN`, variantA);
+      const homeB = await httpGet(`${fx.baseUrl}/zh-CN`, variantB);
+      expect(homeA.cacheKey).toMatch(/\|v=/);
+      expect(homeB.cacheKey).not.toBe(homeA.cacheKey);
+      expect(homeA.body).toBe('<html>default</html>');
+      expect(homeB.body).toBe('<html>default</html>');
+      expect((await httpGet(about, { ...variantA, cookie: 'session=private' })).body).toBe(
+        '<html>default</html>'
+      );
+
+      await revalidatePath('/zh-CN/about');
+      expect((await httpGet(about, variantA)).body).toBe('<html>default</html>');
+      expect((await httpGet(about, variantB)).body).toBe('<html>default</html>');
+      expect(seed).toHaveBeenCalledTimes(experimentIndependent ? 3 : 0);
+    } finally {
+      await teardown(fx);
+    }
+  }
+);
 
 it('never reseeds an evicted successful SSG generation', async () => {
   const store = createMemoryCacheStore({ max: 1 });
