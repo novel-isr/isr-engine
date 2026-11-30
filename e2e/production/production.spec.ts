@@ -99,14 +99,11 @@ checkedBrowserTest(
     for (const isDev of [true, false]) {
       const app = express();
       app.use(createCspNonceMiddleware(), createSecurityMiddleware(isDev));
-      app.get('/favicon.ico', (_req, res) => {
-        res.status(204).end();
-      });
       app.get('/', (_req, res) => {
         res
           .type('html')
           .send(
-            '<!doctype html><html><head><title>Image policy</title></head><body></body></html>'
+            '<!doctype html><html><head><title>Image policy</title><link rel="icon" href="data:,"></head><body></body></html>'
           );
       });
       const server = app.listen(0, '127.0.0.1');
