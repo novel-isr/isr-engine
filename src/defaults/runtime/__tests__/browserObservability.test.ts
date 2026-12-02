@@ -131,11 +131,20 @@ describe('installBrowserObservability', () => {
     vi.stubGlobal('HTMLScriptElement', class {});
     vi.stubGlobal('HTMLLinkElement', LinkElement);
     vi.stubGlobal('performance', {
+      getEntriesByType: () => [
+        { serverTiming: [{ name: 'isrtrace', description: 'page-trace-1' }] },
+      ],
       getEntriesByName: (url: string) => [
         {
           initiatorType: 'link',
           responseEnd: 90,
-          responseStatus: url.includes('main.js') ? 404 : 0,
+          responseStatus: 0,
+          serverTiming: url.includes('main.js')
+            ? [
+                { name: 'trace', description: 'resource-trace-1' },
+                { name: 'http', description: '404' },
+              ]
+            : [],
         },
       ],
     });
@@ -162,6 +171,7 @@ describe('installBrowserObservability', () => {
     ).reports;
     expect(reports[0]).toMatchObject({
       source: 'link',
+      tags: { traceId: 'resource-trace-1', pageTraceId: 'page-trace-1' },
       sessionId: events[0].sessionId,
       anonymousId: events[0].anonymousId,
       extra: {
@@ -172,6 +182,7 @@ describe('installBrowserObservability', () => {
     });
     expect(reports[1].extra).not.toHaveProperty('responseStatus');
     expect(reports[2].extra).not.toHaveProperty('responseStatus');
+    expect(reports[2].tags).toEqual({ pageTraceId: 'page-trace-1' });
   });
 
   it.each(['access', 'write'])(

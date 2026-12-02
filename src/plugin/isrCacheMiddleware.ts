@@ -1666,7 +1666,9 @@ function replayEntry(
       continue;
     }
     try {
-      res.setHeader(name, value);
+      if (lower === 'server-timing')
+        res.appendHeader(name, typeof value === 'number' ? String(value) : value);
+      else res.setHeader(name, value);
     } catch {
       // 某些头只能在写之前设置；失败忽略
     }
@@ -1774,6 +1776,17 @@ function captureAndStore(
       delete headers['Content-Encoding'];
       delete headers['content-length'];
       delete headers['Content-Length'];
+      // Browser navigation traces belong to the live request, never the cached response.
+      const timings = headers['server-timing'];
+      if (timings !== undefined) {
+        const metrics = (Array.isArray(timings) ? timings : [String(timings)])
+          .map(value =>
+            value.replace(/(?:^|,\s*)isrtrace;desc="[0-9a-z-]+"(?=,|$)/gi, '').replace(/^,\s*/, '')
+          )
+          .filter(Boolean);
+        if (metrics.length) headers['server-timing'] = metrics;
+        else delete headers['server-timing'];
+      }
 
       // overflow=false 路径上 chunks 必非 null —— 用 ?? [] 让类型系统能证明
       const safeChunks = chunks ?? [];

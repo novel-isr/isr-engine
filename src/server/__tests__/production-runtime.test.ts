@@ -70,7 +70,7 @@ it('programmatic production serves the built Fetch handler, preserves actions an
         timeoutMs: 1200,
         dynamicResolvers: undefined,
       },
-      telemetry: false,
+      telemetry: { errors: { endpoint: '/telemetry/errors' }, exporters: [], integrations: {} },
     },
   } as never);
   const started = startAppServer(config, app => {
@@ -145,6 +145,23 @@ it('programmatic production serves the built Fetch handler, preserves actions an
       expect(await hit.text()).toContain(`version-${version}`);
     }
   }
+  const assetMiss = await fetch(`${ctx.url}/assets/missing.js`);
+  const traceId = assetMiss.headers.get('x-trace-id');
+  expect(assetMiss.status).toBe(404);
+  expect(traceId).toMatch(/^[0-9a-f-]+$/);
+  expect(assetMiss.headers.get('server-timing')).toContain(`trace;desc="${traceId}"`);
+  expect(assetMiss.headers.get('server-timing')).toContain('http;desc="404"');
+
+  const documentHeaders = { 'sec-fetch-dest': 'document', cookie: 'anon=fixture' };
+  const firstDocument = await fetch(`${ctx.url}/prebuilt`, { headers: documentHeaders });
+  const secondDocument = await fetch(`${ctx.url}/prebuilt`, { headers: documentHeaders });
+  const firstTiming = firstDocument.headers.get('server-timing');
+  const secondTiming = secondDocument.headers.get('server-timing');
+  expect(secondDocument.headers.get('x-cache-status')).toBe('HIT');
+  expect(firstTiming).toMatch(/^isrtrace;desc="[0-9a-f-]+"$/);
+  expect(secondTiming).toMatch(/^isrtrace;desc="[0-9a-f-]+"$/);
+  expect(firstTiming).not.toBe(secondTiming);
+  await Promise.all([firstDocument.text(), secondDocument.text()]);
   const response = await fetch(ctx.url!);
   expect(response.status).toBe(200);
   expect(await response.text()).toContain('production fixture');
