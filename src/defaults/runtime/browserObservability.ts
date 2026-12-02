@@ -314,13 +314,20 @@ function createEndpointErrorReporter(
 
   const captureException = (error: unknown, context: TelemetryCaptureOptions = {}) => {
     const normalized = normalizeError(error);
+    const pageTraceId =
+      typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
+        ? timingDescription(
+            performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming,
+            'isrtrace'
+          )
+        : undefined;
     base.enqueue({
       message: normalized.message,
       name: normalized.name,
       stack: normalized.stack,
       level: typeof context.level === 'string' ? context.level : 'error',
       source: typeof context.source === 'string' ? context.source : undefined,
-      tags: normalizeTags(context.tags),
+      tags: normalizeTags({ pageTraceId, ...context.tags }),
       extra: isRecord(context.extra) ? context.extra : undefined,
       fingerprint: Array.isArray(context.fingerprint) ? context.fingerprint : undefined,
     });
@@ -357,15 +364,20 @@ function createEndpointErrorReporter(
                 : undefined;
           if (shouldIgnore(ignorePatterns, url, undefined)) return;
           const source = target.tagName.toLowerCase();
+          const timing = url ? resourceTiming(url, source, event.timeStamp) : undefined;
+          const sameOriginTiming = url?.startsWith(`${window.location.origin}/`)
+            ? timing
+            : undefined;
+          const status =
+            timing?.responseStatus || Number(timingDescription(sameOriginTiming, 'http'));
           captureException('Resource load failed', {
             level: 'warning',
             source,
+            tags: { traceId: timingDescription(sameOriginTiming, 'trace') },
             extra: {
               url: sanitizeUrl(url, options.includeQueryString),
               rel: target instanceof HTMLLinkElement ? target.rel : undefined,
-              responseStatus: url
-                ? resourceResponseStatus(url, source, event.timeStamp)
-                : undefined,
+              responseStatus: status >= 100 && status <= 599 ? status : undefined,
             },
           });
         }
@@ -390,22 +402,30 @@ function createEndpointErrorReporter(
   };
 }
 
-function resourceResponseStatus(url: string, source: string, errorAt: number): number | undefined {
+function timingDescription(
+  timing: PerformanceResourceTiming | undefined,
+  name: string
+): string | undefined {
+  return timing?.serverTiming?.find(metric => metric.name === name)?.description || undefined;
+}
+
+function resourceTiming(
+  url: string,
+  source: string,
+  errorAt: number
+): PerformanceResourceTiming | undefined {
   if (typeof performance === 'undefined' || typeof performance.getEntriesByName !== 'function')
     return undefined;
-  const timing = (performance.getEntriesByName(url, 'resource') as PerformanceResourceTiming[])
-    .reverse()
-    .find(entry => entry.initiatorType === source);
   // Old loads of the same URL cannot explain this event.
-  if (
-    !timing ||
-    timing.responseEnd <= 0 ||
-    timing.responseEnd > errorAt ||
-    errorAt - timing.responseEnd > 1000
-  )
-    return undefined;
-  const status = timing.responseStatus;
-  return status >= 100 && status <= 599 ? status : undefined;
+  return (performance.getEntriesByName(url, 'resource') as PerformanceResourceTiming[])
+    .reverse()
+    .find(
+      entry =>
+        entry.initiatorType === source &&
+        entry.responseEnd > 0 &&
+        entry.responseEnd <= errorAt &&
+        errorAt - entry.responseEnd <= 1000
+    );
 }
 
 interface FallbackBaseOptions {

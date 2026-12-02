@@ -281,9 +281,17 @@ export async function createProductionRuntime(
     // 在 captureAndStore 阶段会剥掉这一条 Set-Cookie 才入缓存，保证 cache entry
     // user-agnostic）。详见 src/context/createServerRequestContext.ts。
     const cookieDomain = runtime?.cookieDomain;
+    const traceBrowserErrors = Boolean(runtime?.telemetry && runtime.telemetry.errors);
     app.use((req, res, next) => {
       const { data, needsAnonCookie } = createServerRequestContext(req);
       if (needsAnonCookie) applyAnonCookie(res, data.anonId, cookieDomain);
+      if (
+        traceBrowserErrors &&
+        req.headers['sec-fetch-dest'] === 'document' &&
+        /^[0-9a-z-]{1,128}$/i.test(data.traceId)
+      ) {
+        res.append('Server-Timing', `isrtrace;desc="${data.traceId}"`);
+      }
       requestContext.run(data, () => next());
     });
 
@@ -391,7 +399,18 @@ export async function createProductionRuntime(
     // 资产路径绝不可走 SSR fallback：浏览器 strict MIME 检查会因拿到 text/html 拒绝
     // 当 CSS/JS 用。客户端老 hash 资产请求（部署后 hash 变化）应当返真 404，让浏览器
     // 知道资源不存在而不是收到错误 MIME 的 HTML 页面。
-    app.use('/assets', (_req, res) => {
+    app.use('/assets', (req, res) => {
+      if (traceBrowserErrors) {
+        const traceId = getTraceId();
+        if (/^[0-9a-z-]{1,128}$/i.test(traceId)) {
+          res.set('X-Trace-Id', traceId).append('Server-Timing', `trace;desc="${traceId}"`);
+        }
+        res.append('Server-Timing', 'http;desc="404"');
+        logger.warn('[Assets] Client asset not found', {
+          path: req.path.slice(0, 512),
+          status: 404,
+        });
+      }
       res.status(404).set('Cache-Control', 'no-store').end();
     });
 
