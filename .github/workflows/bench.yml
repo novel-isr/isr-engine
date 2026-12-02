@@ -97,7 +97,7 @@ jobs:
           (cd bench/app && pnpm install --ignore-workspace --frozen-lockfile && pnpm run type-check && pnpm run build)
           (cd .bench-baseline/bench/app && pnpm install --ignore-workspace --frozen-lockfile && pnpm run type-check && pnpm run build)
 
-      - name: Measure baseline and current sequentially on this runner
+      - name: Measure both revisions back to back for each scenario
         env:
           WARM_DURATION: ${{ inputs.duration || '15' }}
           BASE_REVISION: ${{ steps.revisions.outputs.base }}
@@ -119,15 +119,16 @@ jobs:
             fi
           }
           trap stop_app EXIT
-          for revision in baseline current; do
-            if [ "$revision" = baseline ]; then
-              app_dir="$artifact_dir/.bench-baseline/bench/app"
-              export BENCH_SOURCE_REVISION="$BASE_REVISION"
-            else
-              app_dir="$artifact_dir/bench/app"
-              export BENCH_SOURCE_REVISION="$CURRENT_REVISION"
-            fi
-            for scenario in warm ssr regeneration; do
+          # Keep the two runs for each scenario close in time on a shared runner.
+          for scenario in warm ssr regeneration; do
+            for revision in baseline current; do
+              if [ "$revision" = baseline ]; then
+                app_dir="$artifact_dir/.bench-baseline/bench/app"
+                export BENCH_SOURCE_REVISION="$BASE_REVISION"
+              else
+                app_dir="$artifact_dir/bench/app"
+                export BENCH_SOURCE_REVISION="$CURRENT_REVISION"
+              fi
               # A fresh process/cache per scenario keeps both revisions' starting conditions equal.
               export BENCH_SERVER_DIAGNOSTICS="$artifact_dir/bench-$revision-$scenario-server.json"
               (cd "$app_dir" && exec setsid node --import "$artifact_dir/bench/server-diagnostics.mjs" ../../dist/cli/cli.js start) > "$artifact_dir/bench-$revision-$scenario.log" 2>&1 &
