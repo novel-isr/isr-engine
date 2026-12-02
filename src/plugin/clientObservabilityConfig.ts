@@ -73,6 +73,7 @@ function resolveAnalyticsConfig(
     retryMaxDelayMs: RETRY_MAX_DELAY_MS,
     webVitals: config.webVitals === false ? false : (config.webVitals?.enabled ?? true),
     trackInitialPage: events.trackInitialPage,
+    ...(events.trackPresence ? { trackPresence: true } : {}),
   };
 }
 
