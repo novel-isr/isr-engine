@@ -19,6 +19,30 @@ describe('installBrowserObservability', () => {
     vi.unstubAllGlobals();
   });
 
+  it('sends opt-in presence only from visible pages and clears its timers on shutdown', async () => {
+    vi.useFakeTimers();
+    installBrowserGlobals();
+    Object.assign(window, { innerWidth: 390, innerHeight: 844 });
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const handle = await installBrowserObservability({
+      app: 'test-blog',
+      analytics: { endpoint: '/analytics', batchSize: 10, flushIntervalMs: 0, trackPresence: true },
+      errorReporting: false,
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await handle.flush();
+    const events = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string).events;
+    expect(events.map((event: { name: string }) => event.name)).toEqual(['page_view', 'presence']);
+    expect(events[0].properties).toMatchObject({ device: 'mobile', viewport: '390x844' });
+    Object.assign(document, { visibilityState: 'hidden' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await handle.flush();
+    handle.shutdown();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('uses cryptographic identifiers and migrates weak persisted browser identifiers', async () => {
     installBrowserGlobals();
     window.localStorage.setItem('isr_engine_builtin_analytics_session', 'runtime_old_random');
@@ -92,6 +116,63 @@ describe('installBrowserObservability', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     }
   );
+
+  it('correlates resource failures with page views and reports available HTTP status without query strings', async () => {
+    const listeners = installBrowserGlobals();
+    class HtmlElement {}
+    class LinkElement extends HtmlElement {
+      tagName = 'LINK';
+      rel = 'modulepreload';
+      href = 'https://example.com/assets/main.js?preview=secret';
+    }
+    vi.stubGlobal('ErrorEvent', class {});
+    vi.stubGlobal('HTMLElement', HtmlElement);
+    vi.stubGlobal('HTMLImageElement', class {});
+    vi.stubGlobal('HTMLScriptElement', class {});
+    vi.stubGlobal('HTMLLinkElement', LinkElement);
+    vi.stubGlobal('performance', {
+      getEntriesByName: (url: string) => [
+        {
+          initiatorType: 'link',
+          responseEnd: 90,
+          responseStatus: url.includes('main.js') ? 404 : 0,
+        },
+      ],
+    });
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const handle = await installBrowserObservability({
+      app: 'test-blog',
+      analytics: { endpoint: '/analytics', batchSize: 10 },
+      errorReporting: { endpoint: '/errors', batchSize: 10 },
+    });
+    const target = new LinkElement();
+    listeners.error({ target, timeStamp: 100 } as unknown as Event);
+    listeners.error({
+      target: Object.assign(new LinkElement(), { href: 'https://cdn.test/other.js' }),
+      timeStamp: 100,
+    } as unknown as Event);
+    listeners.error({ target, timeStamp: 6000 } as unknown as Event);
+    await handle.flush();
+    const events = JSON.parse(
+      fetchMock.mock.calls.find(([url]) => url === '/analytics')?.[1]?.body as string
+    ).events;
+    const reports = JSON.parse(
+      fetchMock.mock.calls.find(([url]) => url === '/errors')?.[1]?.body as string
+    ).reports;
+    expect(reports[0]).toMatchObject({
+      source: 'link',
+      sessionId: events[0].sessionId,
+      anonymousId: events[0].anonymousId,
+      extra: {
+        url: 'https://example.com/assets/main.js',
+        rel: 'modulepreload',
+        responseStatus: 404,
+      },
+    });
+    expect(reports[1].extra).not.toHaveProperty('responseStatus');
+    expect(reports[2].extra).not.toHaveProperty('responseStatus');
+  });
 
   it.each(['access', 'write'])(
     'uses ephemeral cryptographic identifiers when storage %s fails',

@@ -34,6 +34,7 @@ export interface BrowserAnalyticsOptions {
   retryMaxDelayMs?: number;
   webVitals?: boolean;
   trackInitialPage?: boolean;
+  trackPresence?: boolean;
 }
 
 export interface BrowserErrorReportingOptions {
@@ -108,16 +109,27 @@ interface ErrorReporterLike {
   installGlobalHandlers?(options?: Record<string, unknown>): () => void;
 }
 
+interface BrowserIdentity {
+  sessionId: string;
+  anonymousId: string;
+}
+
 export async function installBrowserObservability(
   options: BrowserObservabilityOptions
 ): Promise<BrowserObservabilityHandle> {
   const cleanups: Array<() => void> = [];
   let currentUser: BrowserObservabilityUser | undefined = options.user;
   const getUser = () => currentUser;
+  let identity: BrowserIdentity | null = null;
+  const getIdentity = () => (identity ??= readBrowserIdentity());
   const analytics =
-    options.analytics === false ? null : createEndpointAnalyticsClient(options, getUser);
+    options.analytics === false
+      ? null
+      : createEndpointAnalyticsClient(options, getIdentity, getUser);
   const errorReporter =
-    options.errorReporting === false ? null : createEndpointErrorReporter(options, getUser);
+    options.errorReporting === false
+      ? null
+      : createEndpointErrorReporter(options, getIdentity, getUser);
 
   if (
     analytics &&
@@ -130,6 +142,20 @@ export async function installBrowserObservability(
 
   if (analytics && options.analytics !== false && options.analytics?.trackInitialPage !== false) {
     analytics.page();
+  }
+
+  if (analytics && options.analytics && options.analytics.trackPresence && isBrowser()) {
+    const reportPresence = () => {
+      if (document.visibilityState === 'visible') {
+        analytics.track('presence', browserDeviceProperties());
+      }
+    };
+    const timer = window.setInterval(reportPresence, 60_000);
+    document.addEventListener('visibilitychange', reportPresence);
+    cleanups.push(() => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', reportPresence);
+    });
   }
 
   const globalCleanup = errorReporter?.installGlobalHandlers?.({
@@ -191,6 +217,7 @@ function toPagePath(url: URL, includeQueryString?: boolean): string {
 
 function createEndpointAnalyticsClient(
   options: BrowserObservabilityOptions,
+  getIdentity: () => BrowserIdentity | null,
   getUser: () => BrowserObservabilityUser | undefined
 ): AnalyticsClientLike | null {
   const analyticsOptions = options.analytics === false ? undefined : options.analytics;
@@ -199,6 +226,7 @@ function createEndpointAnalyticsClient(
 
   const base = createEndpointQueue(
     options,
+    getIdentity,
     {
       endpoint,
       batchSize: analyticsOptions?.batchSize ?? 20,
@@ -229,6 +257,7 @@ function createEndpointAnalyticsClient(
           title: isBrowser() && typeof document.title === 'string' ? document.title : undefined,
           referrer:
             isBrowser() && typeof document.referrer === 'string' ? document.referrer : undefined,
+          ...browserDeviceProperties(),
         },
       });
     },
@@ -259,6 +288,7 @@ function createEndpointAnalyticsClient(
 
 function createEndpointErrorReporter(
   options: BrowserObservabilityOptions,
+  getIdentity: () => BrowserIdentity | null,
   getUser: () => BrowserObservabilityUser | undefined
 ): ErrorReporterLike | null {
   const errorOptions = options.errorReporting === false ? undefined : options.errorReporting;
@@ -267,6 +297,7 @@ function createEndpointErrorReporter(
 
   const base = createEndpointQueue(
     options,
+    getIdentity,
     {
       endpoint,
       batchSize: errorOptions?.batchSize ?? 10,
@@ -325,10 +356,17 @@ function createEndpointErrorReporter(
                 ? target.href
                 : undefined;
           if (shouldIgnore(ignorePatterns, url, undefined)) return;
+          const source = target.tagName.toLowerCase();
           captureException('Resource load failed', {
             level: 'warning',
-            source: target.tagName.toLowerCase(),
-            extra: { url: sanitizeUrl(url, options.includeQueryString) },
+            source,
+            extra: {
+              url: sanitizeUrl(url, options.includeQueryString),
+              rel: target instanceof HTMLLinkElement ? target.rel : undefined,
+              responseStatus: url
+                ? resourceResponseStatus(url, source, event.timeStamp)
+                : undefined,
+            },
           });
         }
       };
@@ -352,6 +390,24 @@ function createEndpointErrorReporter(
   };
 }
 
+function resourceResponseStatus(url: string, source: string, errorAt: number): number | undefined {
+  if (typeof performance === 'undefined' || typeof performance.getEntriesByName !== 'function')
+    return undefined;
+  const timing = (performance.getEntriesByName(url, 'resource') as PerformanceResourceTiming[])
+    .reverse()
+    .find(entry => entry.initiatorType === source);
+  // Old loads of the same URL cannot explain this event.
+  if (
+    !timing ||
+    timing.responseEnd <= 0 ||
+    timing.responseEnd > errorAt ||
+    errorAt - timing.responseEnd > 1000
+  )
+    return undefined;
+  const status = timing.responseStatus;
+  return status >= 100 && status <= 599 ? status : undefined;
+}
+
 interface FallbackBaseOptions {
   endpoint: string;
   batchSize: number;
@@ -371,14 +427,13 @@ interface FallbackPayload {
 
 function createEndpointQueue(
   options: BrowserObservabilityOptions,
+  getIdentity: () => BrowserIdentity | null,
   baseOptions: FallbackBaseOptions,
   getUser: () => BrowserObservabilityUser | undefined
 ) {
+  const identity = getIdentity();
+  if (!identity) return null;
   const queue: FallbackPayload[] = [];
-  const sessionId = readOrCreateBrowserId(`${baseOptions.key}_session`);
-  const anonymousId = readOrCreateBrowserId(`${baseOptions.key}_anonymous`);
-  // Telemetry is optional: fail closed for identifiers without blocking client hydration.
-  if (!sessionId || !anonymousId) return null;
   let timer: number | null = null;
   let retryTimer: number | null = null;
   let inFlight = false;
@@ -427,8 +482,7 @@ function createEndpointQueue(
       ts: Date.now(),
       release: options.release,
       environment: options.environment,
-      sessionId,
-      anonymousId,
+      ...identity,
       user: getUser(),
       url: currentPath(options.includeQueryString),
       ...payload,
@@ -687,6 +741,10 @@ function currentNavigationType(): string | undefined {
   return typeof nav?.type === 'string' ? nav.type : undefined;
 }
 
+function browserDeviceProperties(): Record<string, string | undefined> {
+  return { device: currentDevice(), viewport: currentViewport() };
+}
+
 function currentDevice(): string | undefined {
   if (!isBrowser()) return undefined;
   const uaData = (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData;
@@ -793,6 +851,13 @@ function readOrCreateBrowserId(key: string): string | null {
     // Persisting an identifier is optional and must not affect event delivery.
   }
   return next;
+}
+
+function readBrowserIdentity(): BrowserIdentity | null {
+  // Retain existing analytics identities when the collector starts using them for errors.
+  const sessionId = readOrCreateBrowserId('isr_engine_builtin_analytics_session');
+  const anonymousId = readOrCreateBrowserId('isr_engine_builtin_analytics_anonymous');
+  return sessionId && anonymousId ? { sessionId, anonymousId } : null;
 }
 
 /** 解析 ignoreSourcePatterns 选项 —— false 关闭过滤；数组与默认合并；缺省走默认。 */

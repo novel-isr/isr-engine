@@ -275,6 +275,8 @@ export interface RuntimeTelemetryEndpointOptions {
 export interface RuntimeTelemetryEventsConfig extends RuntimeTelemetryEndpointOptions {
   /** 是否自动上报首屏 page_view；默认 true */
   trackInitialPage: boolean;
+  /** 可见页面每分钟上报一次 presence；用于估算在线访客，默认关闭。 */
+  trackPresence?: boolean;
 }
 
 export interface RuntimeTelemetryErrorsConfig extends RuntimeTelemetryEndpointOptions {
