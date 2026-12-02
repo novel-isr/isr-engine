@@ -89,11 +89,6 @@ browserTest(
       expect(trace).toBeTruthy();
       expect(trace).not.toBe(pageTrace);
       const payload = JSON.parse((await reportRequest.fetchPostData()) ?? '{}');
-      const timing = await page.evaluate(
-        url => performance.getEntriesByName(url, 'resource').map(entry => entry.toJSON()),
-        resourceUrl
-      );
-      console.log('Resource Timing after the browser error', JSON.stringify(timing));
       expect(payload.reports).toContainEqual(
         expect.objectContaining({
           source: 'link',
