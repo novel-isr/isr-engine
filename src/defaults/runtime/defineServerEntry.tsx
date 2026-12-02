@@ -54,6 +54,7 @@ import type { RuntimeConfig } from '../../types/ISRConfig';
 import { getRequestContext } from '../../context/RequestContext';
 import { markUncacheable } from '../../context/CacheTagContext';
 import { createRenderErrorHandler, isRenderCancellation } from './renderCancellation';
+import { actionMediaType, readServerActionForm } from './serverActionForm';
 
 interface DefaultRscPayload {
   root: React.ReactNode;
@@ -334,10 +335,11 @@ async function runRscPipeline(
 
   if (renderRequest.isAction) {
     if (renderRequest.actionId) {
-      const contentType = request.headers.get('content-type');
-      const body = contentType?.startsWith('multipart/form-data')
-        ? await request.formData()
-        : await request.text();
+      const body =
+        actionMediaType(request) === 'multipart/form-data'
+          ? await readServerActionForm(request)
+          : await request.text();
+      if (body instanceof Response) return body;
       temporaryReferences = createTemporaryReferenceSet();
       const args = await decodeReply(body, { temporaryReferences });
       const action = await loadServerAction(renderRequest.actionId);
@@ -349,8 +351,11 @@ async function runRscPipeline(
         actionStatus = 500;
       }
     } else {
-      const formData = await request.formData();
+      const formData = await readServerActionForm(request);
+      if (formData instanceof Response) return formData;
       const decodedAction = await decodeAction(formData);
+      if (!decodedAction)
+        return new Response('Missing Server Action form binding', { status: 400 });
       try {
         const result = await decodedAction();
         formState = await decodeFormState(result, formData);
