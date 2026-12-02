@@ -364,7 +364,8 @@ function createEndpointErrorReporter(
                 : undefined;
           if (shouldIgnore(ignorePatterns, url, undefined)) return;
           const source = target.tagName.toLowerCase();
-          const timing = url ? resourceTiming(url, source, event.timeStamp) : undefined;
+          const rel = target instanceof HTMLLinkElement ? target.rel : undefined;
+          const timing = url ? resourceTiming(url, source, rel, event.timeStamp) : undefined;
           const sameOriginTiming = url?.startsWith(`${window.location.origin}/`)
             ? timing
             : undefined;
@@ -376,7 +377,7 @@ function createEndpointErrorReporter(
             tags: { traceId: timingDescription(sameOriginTiming, 'trace') },
             extra: {
               url: sanitizeUrl(url, options.includeQueryString),
-              rel: target instanceof HTMLLinkElement ? target.rel : undefined,
+              rel,
               responseStatus: status >= 100 && status <= 599 ? status : undefined,
             },
           });
@@ -412,16 +413,23 @@ function timingDescription(
 function resourceTiming(
   url: string,
   source: string,
+  rel: string | undefined,
   errorAt: number
 ): PerformanceResourceTiming | undefined {
   if (typeof performance === 'undefined' || typeof performance.getEntriesByName !== 'function')
     return undefined;
+  // Chromium's module loader and speculative preload scanner can classify the
+  // request as script or other, even though the error target is a link element.
+  const modulePreload =
+    source === 'link' && rel?.toLowerCase().split(/\s+/).includes('modulepreload');
   // Old loads of the same URL cannot explain this event.
   return (performance.getEntriesByName(url, 'resource') as PerformanceResourceTiming[])
     .reverse()
     .find(
       entry =>
-        entry.initiatorType === source &&
+        (entry.initiatorType === source ||
+          (modulePreload &&
+            (entry.initiatorType === 'script' || entry.initiatorType === 'other'))) &&
         entry.responseEnd > 0 &&
         entry.responseEnd <= errorAt &&
         errorAt - entry.responseEnd <= 1000

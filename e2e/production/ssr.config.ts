@@ -43,7 +43,17 @@ export default {
       fallbackSource: 'local',
     },
     seo: undefined,
-    telemetry: false,
+    telemetry: {
+      app: 'production-e2e',
+      release: undefined,
+      environment: 'production',
+      includeQueryString: false,
+      events: false,
+      errors: { endpoint: '/api/observability/errors', sampleRate: 1, captureResourceErrors: true },
+      webVitals: false,
+      exporters: [],
+      integrations: {},
+    },
   },
   ssg: {
     routes: ['/static', '/regenerated'],

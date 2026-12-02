@@ -52,6 +52,56 @@ async function waitForHydratedCounter(page: Page) {
   );
 }
 
+browserTest(
+  'reports the original HTTP status and trace for a failed module preload',
+  async ({ page }) => {
+    const resource = '/assets/missing-preload.js';
+    const resourceUrl = productionUrl(resource);
+    const removeInterception = await interceptRequests(page, async request => {
+      if (request.url() === productionUrl('/api/observability/errors')) {
+        await request.respond({ status: 202 });
+      }
+    });
+    try {
+      const documentResponse = await page.goto(productionUrl('/'));
+      const pageTrace = /isrtrace;desc="([^"]+)"/.exec(
+        documentResponse?.headers()['server-timing'] ?? ''
+      )?.[1];
+      expect(pageTrace).toBeTruthy();
+      await waitForHydratedCounter(page);
+
+      const [failed, reportRequest] = await Promise.all([
+        page.waitForResponse(response => response.url() === resourceUrl),
+        page.waitForRequest(
+          request =>
+            request.method() === 'POST' &&
+            request.url() === productionUrl('/api/observability/errors')
+        ),
+        page.evaluate(href => {
+          const link = document.createElement('link');
+          link.rel = 'modulepreload';
+          link.href = href;
+          document.head.append(link);
+        }, resource),
+      ]);
+      expect(failed.status()).toBe(404);
+      const trace = failed.headers()['x-trace-id'];
+      expect(trace).toBeTruthy();
+      expect(trace).not.toBe(pageTrace);
+      const payload = JSON.parse((await reportRequest.fetchPostData()) ?? '{}');
+      expect(payload.reports).toContainEqual(
+        expect.objectContaining({
+          source: 'link',
+          tags: { traceId: trace, pageTraceId: pageTrace },
+          extra: { url: resourceUrl, rel: 'modulepreload', responseStatus: 404 },
+        })
+      );
+    } finally {
+      await removeInterception();
+    }
+  }
+);
+
 async function incrementCounter(page: Page) {
   await page.locator(initialCount).click();
   await page.waitForSelector(incrementedCount, { visible: true });

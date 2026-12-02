@@ -117,73 +117,76 @@ describe('installBrowserObservability', () => {
     }
   );
 
-  it('correlates resource failures with page views and reports available HTTP status without query strings', async () => {
-    const listeners = installBrowserGlobals();
-    class HtmlElement {}
-    class LinkElement extends HtmlElement {
-      tagName = 'LINK';
-      rel = 'modulepreload';
-      href = 'https://example.com/assets/main.js?preview=secret';
-    }
-    vi.stubGlobal('ErrorEvent', class {});
-    vi.stubGlobal('HTMLElement', HtmlElement);
-    vi.stubGlobal('HTMLImageElement', class {});
-    vi.stubGlobal('HTMLScriptElement', class {});
-    vi.stubGlobal('HTMLLinkElement', LinkElement);
-    vi.stubGlobal('performance', {
-      getEntriesByType: () => [
-        { serverTiming: [{ name: 'isrtrace', description: 'page-trace-1' }] },
-      ],
-      getEntriesByName: (url: string) => [
-        {
-          initiatorType: 'link',
-          responseEnd: 90,
-          responseStatus: 0,
-          serverTiming: url.includes('main.js')
-            ? [
-                { name: 'trace', description: 'resource-trace-1' },
-                { name: 'http', description: '404' },
-              ]
-            : [],
+  it.each(['link', 'script', 'other'])(
+    'correlates a modulepreload failure when resource timing uses initiator %s',
+    async initiatorType => {
+      const listeners = installBrowserGlobals();
+      class HtmlElement {}
+      class LinkElement extends HtmlElement {
+        tagName = 'LINK';
+        rel = 'modulepreload';
+        href = 'https://example.com/assets/main.js?preview=secret';
+      }
+      vi.stubGlobal('ErrorEvent', class {});
+      vi.stubGlobal('HTMLElement', HtmlElement);
+      vi.stubGlobal('HTMLImageElement', class {});
+      vi.stubGlobal('HTMLScriptElement', class {});
+      vi.stubGlobal('HTMLLinkElement', LinkElement);
+      vi.stubGlobal('performance', {
+        getEntriesByType: () => [
+          { serverTiming: [{ name: 'isrtrace', description: 'page-trace-1' }] },
+        ],
+        getEntriesByName: (url: string) => [
+          {
+            initiatorType,
+            responseEnd: 90,
+            responseStatus: 0,
+            serverTiming: url.includes('main.js')
+              ? [
+                  { name: 'trace', description: 'resource-trace-1' },
+                  { name: 'http', description: '404' },
+                ]
+              : [],
+          },
+        ],
+      });
+      const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const handle = await installBrowserObservability({
+        app: 'test-blog',
+        analytics: { endpoint: '/analytics', batchSize: 10 },
+        errorReporting: { endpoint: '/errors', batchSize: 10 },
+      });
+      const target = new LinkElement();
+      listeners.error({ target, timeStamp: 100 } as unknown as Event);
+      listeners.error({
+        target: Object.assign(new LinkElement(), { href: 'https://cdn.test/other.js' }),
+        timeStamp: 100,
+      } as unknown as Event);
+      listeners.error({ target, timeStamp: 6000 } as unknown as Event);
+      await handle.flush();
+      const events = JSON.parse(
+        fetchMock.mock.calls.find(([url]) => url === '/analytics')?.[1]?.body as string
+      ).events;
+      const reports = JSON.parse(
+        fetchMock.mock.calls.find(([url]) => url === '/errors')?.[1]?.body as string
+      ).reports;
+      expect(reports[0]).toMatchObject({
+        source: 'link',
+        tags: { traceId: 'resource-trace-1', pageTraceId: 'page-trace-1' },
+        sessionId: events[0].sessionId,
+        anonymousId: events[0].anonymousId,
+        extra: {
+          url: 'https://example.com/assets/main.js',
+          rel: 'modulepreload',
+          responseStatus: 404,
         },
-      ],
-    });
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
-    vi.stubGlobal('fetch', fetchMock);
-    const handle = await installBrowserObservability({
-      app: 'test-blog',
-      analytics: { endpoint: '/analytics', batchSize: 10 },
-      errorReporting: { endpoint: '/errors', batchSize: 10 },
-    });
-    const target = new LinkElement();
-    listeners.error({ target, timeStamp: 100 } as unknown as Event);
-    listeners.error({
-      target: Object.assign(new LinkElement(), { href: 'https://cdn.test/other.js' }),
-      timeStamp: 100,
-    } as unknown as Event);
-    listeners.error({ target, timeStamp: 6000 } as unknown as Event);
-    await handle.flush();
-    const events = JSON.parse(
-      fetchMock.mock.calls.find(([url]) => url === '/analytics')?.[1]?.body as string
-    ).events;
-    const reports = JSON.parse(
-      fetchMock.mock.calls.find(([url]) => url === '/errors')?.[1]?.body as string
-    ).reports;
-    expect(reports[0]).toMatchObject({
-      source: 'link',
-      tags: { traceId: 'resource-trace-1', pageTraceId: 'page-trace-1' },
-      sessionId: events[0].sessionId,
-      anonymousId: events[0].anonymousId,
-      extra: {
-        url: 'https://example.com/assets/main.js',
-        rel: 'modulepreload',
-        responseStatus: 404,
-      },
-    });
-    expect(reports[1].extra).not.toHaveProperty('responseStatus');
-    expect(reports[2].extra).not.toHaveProperty('responseStatus');
-    expect(reports[2].tags).toEqual({ pageTraceId: 'page-trace-1' });
-  });
+      });
+      expect(reports[1].extra).not.toHaveProperty('responseStatus');
+      expect(reports[2].extra).not.toHaveProperty('responseStatus');
+      expect(reports[2].tags).toEqual({ pageTraceId: 'page-trace-1' });
+    }
+  );
 
   it.each(['access', 'write'])(
     'uses ephemeral cryptographic identifiers when storage %s fails',
