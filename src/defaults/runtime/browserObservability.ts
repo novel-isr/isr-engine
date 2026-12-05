@@ -384,8 +384,18 @@ function createEndpointErrorReporter(
         }
       };
       const onRejection = (event: PromiseRejectionEvent) => {
-        if (shouldIgnore(ignorePatterns, undefined, event.reason)) return;
-        captureException(event.reason, { source: 'unhandledrejection' });
+        const reason: unknown = event.reason;
+        if (shouldIgnore(ignorePatterns, undefined, reason)) return;
+        captureException(reason, {
+          source: 'unhandledrejection',
+          extra: {
+            rejectionReasonType: isErrorValue(reason)
+              ? 'error'
+              : reason === null
+                ? 'null'
+                : typeof reason,
+          },
+        });
       };
       window.addEventListener('error', onError, true);
       window.addEventListener('unhandledrejection', onRejection);
@@ -919,15 +929,27 @@ export function shouldIgnore(
   return false;
 }
 
+function isErrorValue(value: unknown): value is Error | DOMException {
+  return (
+    value instanceof Error || (typeof DOMException !== 'undefined' && value instanceof DOMException)
+  );
+}
+
 function normalizeError(error: unknown): { message: string; name?: string; stack?: string } {
-  if (error instanceof Error) {
-    return { message: error.message, name: error.name, stack: error.stack };
+  if (isErrorValue(error)) {
+    return {
+      message: error.message.trim() ? error.message : JSON.stringify(error.message),
+      name: error.name,
+      stack: 'stack' in error && typeof error.stack === 'string' ? error.stack : undefined,
+    };
   }
-  if (typeof error === 'string') return { message: error };
+  if (typeof error === 'string') return { message: error.trim() ? error : JSON.stringify(error) };
+  if (typeof error !== 'object')
+    return { message: typeof error === 'function' ? '[Function]' : String(error) };
   try {
-    return { message: JSON.stringify(error) };
+    return { message: JSON.stringify(error) ?? '[Object]' };
   } catch {
-    return { message: String(error) };
+    return { message: '[Object]' };
   }
 }
 

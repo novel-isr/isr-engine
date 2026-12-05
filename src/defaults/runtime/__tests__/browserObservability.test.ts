@@ -188,6 +188,49 @@ describe('installBrowserObservability', () => {
     }
   );
 
+  it('records the exact rejection value type without inventing a stack or losing an empty reason', async () => {
+    const listeners = installBrowserGlobals();
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const handle = await installBrowserObservability({
+      app: 'test-blog',
+      errorReporting: { endpoint: '/errors', flushIntervalMs: 0 },
+    });
+    const textReason = 'Object Not Found Matching Id:2, MethodName:update, ParamCount:4';
+    const error = new TypeError('render failed');
+    for (const reason of [textReason, error, undefined, '', { code: 'ABORTED' }]) {
+      listeners.unhandledrejection({ reason } as PromiseRejectionEvent);
+    }
+    await handle.flush();
+    const { reports } = JSON.parse(fetchMock.mock.calls[0]?.[1]?.body as string);
+    expect(reports.map((report: { source: string }) => report.source)).toEqual(
+      Array(5).fill('unhandledrejection')
+    );
+    expect(reports[0]).toMatchObject({
+      message: textReason,
+      extra: { rejectionReasonType: 'string' },
+    });
+    expect(reports[0]).not.toHaveProperty('stack');
+    expect(reports[1]).toMatchObject({
+      name: 'TypeError',
+      message: error.message,
+      stack: error.stack,
+      extra: { rejectionReasonType: 'error' },
+    });
+    expect(reports[2]).toMatchObject({
+      message: 'undefined',
+      extra: { rejectionReasonType: 'undefined' },
+    });
+    expect(reports[3]).toMatchObject({
+      message: '""',
+      extra: { rejectionReasonType: 'string' },
+    });
+    expect(reports[4]).toMatchObject({
+      message: '{"code":"ABORTED"}',
+      extra: { rejectionReasonType: 'object' },
+    });
+  });
+
   it.each(['access', 'write'])(
     'uses ephemeral cryptographic identifiers when storage %s fails',
     async failure => {
