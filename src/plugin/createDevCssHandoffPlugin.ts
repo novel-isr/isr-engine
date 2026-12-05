@@ -32,23 +32,24 @@ const SPECIAL_STYLESHEET_QUERY = /[?&](?:direct|inline|raw|url)(?:[=&]|$)/;
 // Keep this in lockstep with Vite's SPECIAL_QUERY_RE: these requests produce values or
 // separate execution contexts, so they cannot contribute stylesheets to the document graph.
 const TERMINAL_CLIENT_RESOURCE_QUERY = /[?&](?:worker|sharedworker|raw|url)\b/;
-let pinnedRscServerRuntimePath: string | undefined;
+const pinnedRscModulePaths = new Map<string, string>();
 
-function getPinnedRscServerRuntimePath(): string {
-  if (pinnedRscServerRuntimePath) return pinnedRscServerRuntimePath;
+function getPinnedRscModulePath(specifier: string): string {
+  const cached = pinnedRscModulePaths.get(specifier);
+  if (cached) return cached;
   const requireFromEngine = createRequire(
     typeof import.meta.url === 'string' ? import.meta.url : __filename
   );
-  pinnedRscServerRuntimePath = realpathSync(
-    requireFromEngine.resolve('@vitejs/plugin-rsc/react/rsc/server')
-  );
-  return pinnedRscServerRuntimePath;
+  const resolved = realpathSync(requireFromEngine.resolve(specifier));
+  pinnedRscModulePaths.set(specifier, resolved);
+  return resolved;
 }
 
 const VITE_HMR_TIMESTAMP_VALUE = /^\d{13}$/;
 const VITE_DEP_VERSION_RE = /[?&](v=[\w.-]+)\b/;
 const DEV_STYLE_GENERATION_VALUE = /^(?:0|[1-9]\d*)$/;
 const PINNED_VITE_VERSION = packageJson.peerDependencies.vite;
+const PINNED_RSC_VERSION = packageJson.dependencies['@vitejs/plugin-rsc'];
 
 export function assertPinnedViteVersion(actualVersion: string): void {
   if (actualVersion !== PINNED_VITE_VERSION) {
@@ -156,17 +157,17 @@ function hasUseClientDirective(code: string, id: string): boolean {
 function unsupportedClientProxy(id: string): Error {
   return new Error(
     `[isr-engine] Unsupported @vitejs/plugin-rsc client reference proxy shape in ${id}. ` +
-      'Expected the pinned 0.5.39 registerClientReference wrapper.'
+      `Expected the pinned ${PINNED_RSC_VERSION} registerClientReference wrapper.`
   );
 }
 
-function isPinnedRscServerRuntime(value: string): boolean {
+function isPinnedRscModule(value: string, specifier: string): boolean {
   try {
     const url = new URL(value);
     if (url.protocol !== 'file:') return false;
     url.search = '';
     url.hash = '';
-    return realpathSync(fileURLToPath(url)) === getPinnedRscServerRuntimePath();
+    return realpathSync(fileURLToPath(url)) === getPinnedRscModulePath(specifier);
   } catch {
     return false;
   }
@@ -387,7 +388,7 @@ export function clientReferenceIdFromProxy(code: string, id: string, root: strin
     (statement): statement is ts.ImportDeclaration =>
       ts.isImportDeclaration(statement) &&
       ts.isStringLiteral(statement.moduleSpecifier) &&
-      isPinnedRscServerRuntime(statement.moduleSpecifier.text) &&
+      isPinnedRscModule(statement.moduleSpecifier.text, '@vitejs/plugin-rsc/react/rsc/server') &&
       statement.modifiers === undefined &&
       statement.importClause?.name === undefined &&
       statement.importClause?.isTypeOnly === false &&
@@ -572,204 +573,70 @@ function propertyName(node: ts.PropertyName | undefined): string | undefined {
   return ts.isIdentifier(node) || ts.isStringLiteral(node) ? node.text : undefined;
 }
 
-function isPropertyPath(node: ts.Node, root: string, ...properties: string[]): boolean {
-  let current = node;
-  for (const property of [...properties].reverse()) {
-    if (!ts.isPropertyAccessExpression(current) || current.name.text !== property) return false;
-    current = current.expression;
-  }
-  return identifierIs(current, root);
+// The exact plugin-rsc version is locked. Match the whole generated factory before
+// instrumenting it, including its per-request nonce lookup and cache invalidation.
+const resourceFactoryPrinter = ts.createPrinter({ removeComments: true });
+const pinnedResourceFactorySource = ts.createSourceFile(
+  'plugin-rsc-resources.js',
+  `const factory = (React, deps, RemoveDuplicateServerCss, precedence, getResourceOptionsCallback) => {
+    let cachedNonce;
+    let cachedElement;
+    return function Resources() {
+      const nonce = getResourceOptionsCallback()?.()?.nonce;
+      if (!cachedElement || nonce !== cachedNonce) {
+        cachedElement = React.createElement(React.Fragment, null, [...deps.css.map((href) => React.createElement("link", {
+          key: "css:" + href,
+          rel: "stylesheet",
+          crossOrigin: "anonymous",
+          ...nonce ? { nonce } : {},
+          ...precedence ? { precedence } : {},
+          href,
+          "data-rsc-css-href": href
+        })), RemoveDuplicateServerCss && React.createElement(RemoveDuplicateServerCss, { key: "remove-duplicate-css" })]);
+        cachedNonce = nonce;
+      }
+      return cachedElement;
+    };
+  };`,
+  ts.ScriptTarget.Latest,
+  true,
+  ts.ScriptKind.JS
+);
+const pinnedFactoryStatement = pinnedResourceFactorySource.statements[0];
+const pinnedFactory =
+  pinnedFactoryStatement && ts.isVariableStatement(pinnedFactoryStatement)
+    ? pinnedFactoryStatement.declarationList.declarations[0]?.initializer
+    : undefined;
+if (!pinnedFactory) {
+  throw new Error('Invalid pinned plugin-rsc resource factory.');
 }
+const pinnedResourcesFactory = resourceFactorySignature(pinnedFactory, pinnedResourceFactorySource);
 
-function isCreateElementCall(
-  node: ts.Node,
-  reactBinding: string,
-  argumentCount: number
-): node is ts.CallExpression {
-  return (
-    ts.isCallExpression(node) &&
-    node.arguments.length === argumentCount &&
-    isPropertyPath(node.expression, reactBinding, 'createElement')
-  );
-}
-
-function isPinnedLinkProps(node: ts.Node, hrefBinding: string, precedenceBinding: string): boolean {
-  if (!ts.isObjectLiteralExpression(node) || node.properties.length !== 6) return false;
-  const [key, rel, crossOrigin, precedence, href, dataHref] = node.properties;
-  if (
-    !key ||
-    !ts.isPropertyAssignment(key) ||
-    propertyName(key.name) !== 'key' ||
-    !ts.isBinaryExpression(key.initializer) ||
-    key.initializer.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
-    !stringIs(key.initializer.left, 'css:') ||
-    !identifierIs(key.initializer.right, hrefBinding)
-  ) {
-    return false;
+function resourceFactorySignature(factory: ts.Expression, source: ts.SourceFile): string {
+  // Printing the AST first distinguishes statements whose meaning depends on a line break.
+  const text = resourceFactoryPrinter.printNode(ts.EmitHint.Expression, factory, source);
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  const tokens: string[] = [];
+  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
+    tokens.push(
+      token === ts.SyntaxKind.StringLiteral
+        ? JSON.stringify(scanner.getTokenValue())
+        : scanner.getTokenText()
+    );
   }
-  if (
-    !rel ||
-    !ts.isPropertyAssignment(rel) ||
-    propertyName(rel.name) !== 'rel' ||
-    !stringIs(rel.initializer, 'stylesheet')
-  ) {
-    return false;
-  }
-  if (
-    !crossOrigin ||
-    !ts.isPropertyAssignment(crossOrigin) ||
-    propertyName(crossOrigin.name) !== 'crossOrigin' ||
-    !stringIs(crossOrigin.initializer, 'anonymous')
-  ) {
-    return false;
-  }
-  if (!precedence || !ts.isSpreadAssignment(precedence)) return false;
-  const condition = precedence.expression;
-  if (
-    !ts.isConditionalExpression(condition) ||
-    !identifierIs(condition.condition, precedenceBinding) ||
-    !ts.isObjectLiteralExpression(condition.whenTrue) ||
-    condition.whenTrue.properties.length !== 1 ||
-    !ts.isShorthandPropertyAssignment(condition.whenTrue.properties[0]) ||
-    condition.whenTrue.properties[0].name.text !== precedenceBinding ||
-    !ts.isObjectLiteralExpression(condition.whenFalse) ||
-    condition.whenFalse.properties.length !== 0
-  ) {
-    return false;
-  }
-  if (
-    !href ||
-    !ts.isShorthandPropertyAssignment(href) ||
-    href.name.text !== hrefBinding ||
-    !dataHref ||
-    !ts.isPropertyAssignment(dataHref) ||
-    propertyName(dataHref.name) !== 'data-rsc-css-href' ||
-    !identifierIs(dataHref.initializer, hrefBinding)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function isPinnedResourcesFactory(factory: ts.ArrowFunction | ts.FunctionExpression): boolean {
-  const parameterNames = ['React', 'deps', 'RemoveDuplicateServerCss', 'precedence'];
-  if (
-    factory.parameters.length !== parameterNames.length ||
-    !factory.parameters.every((parameter, index) => {
-      const expected = parameterNames[index];
-      return expected !== undefined && identifierIs(parameter.name, expected);
-    }) ||
-    !ts.isBlock(factory.body) ||
-    factory.body.statements.length !== 2
-  ) {
-    return false;
-  }
-  const [element, factoryReturn] = factory.body.statements;
-  if (
-    !element ||
-    !ts.isVariableStatement(element) ||
-    (element.declarationList.flags & ts.NodeFlags.Const) === 0 ||
-    element.declarationList.declarations.length !== 1
-  ) {
-    return false;
-  }
-  const declaration = element.declarationList.declarations[0];
-  if (!declaration || !identifierIs(declaration.name, 'element')) return false;
-  if (
-    !factoryReturn ||
-    !ts.isReturnStatement(factoryReturn) ||
-    !factoryReturn.expression ||
-    !ts.isFunctionExpression(factoryReturn.expression) ||
-    !identifierIs(factoryReturn.expression.name, 'Resources') ||
-    factoryReturn.expression.parameters.length !== 0 ||
-    factoryReturn.expression.body.statements.length !== 1
-  ) {
-    return false;
-  }
-  const resourcesReturn = factoryReturn.expression.body.statements[0];
-  const resourcesCall = declaration.initializer;
-  if (
-    !resourcesReturn ||
-    !ts.isReturnStatement(resourcesReturn) ||
-    !identifierIs(resourcesReturn.expression, 'element') ||
-    !resourcesCall ||
-    !isCreateElementCall(resourcesCall, 'React', 3)
-  ) {
-    return false;
-  }
-  const [fragment, nullValue, children] = resourcesCall.arguments;
-  if (
-    !fragment ||
-    !isPropertyPath(fragment, 'React', 'Fragment') ||
-    nullValue?.kind !== ts.SyntaxKind.NullKeyword ||
-    !children ||
-    !ts.isArrayLiteralExpression(children) ||
-    children.elements.length !== 2
-  ) {
-    return false;
-  }
-
-  const [linksSpread, cleanup] = children.elements;
-  if (
-    !linksSpread ||
-    !ts.isSpreadElement(linksSpread) ||
-    !ts.isCallExpression(linksSpread.expression)
-  ) {
-    return false;
-  }
-  const mapCall = linksSpread.expression;
-  const mapCallback = mapCall.arguments[0];
-  const linkCall =
-    mapCallback &&
-    ts.isArrowFunction(mapCallback) &&
-    isCreateElementCall(mapCallback.body, 'React', 2)
-      ? mapCallback.body
-      : undefined;
-  if (
-    !isPropertyPath(mapCall.expression, 'deps', 'css', 'map') ||
-    mapCall.arguments.length !== 1 ||
-    !mapCallback ||
-    !ts.isArrowFunction(mapCallback) ||
-    mapCallback.parameters.length !== 1 ||
-    !identifierIs(mapCallback.parameters[0]?.name, 'href') ||
-    !linkCall ||
-    !stringIs(linkCall.arguments[0], 'link') ||
-    !linkCall.arguments[1] ||
-    !isPinnedLinkProps(linkCall.arguments[1], 'href', 'precedence')
-  ) {
-    return false;
-  }
-
-  if (
-    !cleanup ||
-    !ts.isBinaryExpression(cleanup) ||
-    cleanup.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken ||
-    !identifierIs(cleanup.left, 'RemoveDuplicateServerCss') ||
-    !isCreateElementCall(cleanup.right, 'React', 2) ||
-    !identifierIs(cleanup.right.arguments[0], 'RemoveDuplicateServerCss') ||
-    !ts.isObjectLiteralExpression(cleanup.right.arguments[1]) ||
-    cleanup.right.arguments[1].properties.length !== 1
-  ) {
-    return false;
-  }
-  const cleanupKey = cleanup.right.arguments[1].properties[0];
-  return (
-    cleanupKey !== undefined &&
-    ts.isPropertyAssignment(cleanupKey) &&
-    propertyName(cleanupKey.name) === 'key' &&
-    stringIs(cleanupKey.initializer, 'remove-duplicate-css')
-  );
+  return tokens.join('\0');
 }
 
 function addTransportMediaToPinnedFactory(
   source: ts.SourceFile,
   code: string,
-  factory: ts.ArrowFunction | ts.FunctionExpression
+  factory: ts.ArrowFunction
 ): string {
   let linkProps: ts.ObjectLiteralExpression | undefined;
   const visit = (node: ts.Node) => {
-    if (ts.isObjectLiteralExpression(node) && isPinnedLinkProps(node, 'href', 'precedence')) {
-      linkProps = node;
+    if (ts.isCallExpression(node) && stringIs(node.arguments[0], 'link')) {
+      const props = node.arguments[1];
+      if (props && ts.isObjectLiteralExpression(props)) linkProps = props;
     }
     ts.forEachChild(node, visit);
   };
@@ -838,6 +705,35 @@ function defaultImportBinding(
   return statement.importClause.name.text;
 }
 
+function resourceOptionsImportBinding(statement: ts.Statement | undefined): string | undefined {
+  if (
+    !statement ||
+    !ts.isImportDeclaration(statement) ||
+    !ts.isStringLiteral(statement.moduleSpecifier)
+  )
+    return undefined;
+  const clause = statement.importClause;
+  const bindings = clause?.namedBindings;
+  if (
+    !clause ||
+    clause.isTypeOnly ||
+    clause.name ||
+    !bindings ||
+    !ts.isNamedImports(bindings) ||
+    bindings.elements.length !== 1
+  )
+    return undefined;
+  const [binding] = bindings.elements;
+  if (
+    !binding ||
+    binding.isTypeOnly ||
+    (binding.propertyName ?? binding.name).text !== 'getResourceOptionsCallbackInternal' ||
+    !isPinnedRscModule(statement.moduleSpecifier.text, '@vitejs/plugin-rsc/core/rsc')
+  )
+    return undefined;
+  return binding.name.text;
+}
+
 export function instrumentDevRscStylesheetModule(
   code: string,
   id: string,
@@ -869,18 +765,20 @@ export function instrumentDevRscStylesheetModule(
       : undefined;
 
   const reactBinding = defaultImportBinding(source.statements[0], 'react');
+  const resourceOptionsBinding = resourceOptionsImportBinding(source.statements[1]);
   const cleanupBinding = defaultImportBinding(
-    source.statements[1],
+    source.statements[2],
     VITE_RSC_REMOVE_DUPLICATE_CSS_ID
   );
   const depsArgument =
     initializer && ts.isCallExpression(initializer) ? initializer.arguments[1] : undefined;
 
   if (
-    source.statements.length !== 3 ||
+    source.statements.length !== 4 ||
     reactBinding === undefined ||
+    resourceOptionsBinding === undefined ||
     cleanupBinding === undefined ||
-    source.statements[2] !== resourcesStatement ||
+    source.statements[3] !== resourcesStatement ||
     !resourcesStatement ||
     resourcesStatement.modifiers?.length !== 1 ||
     resourcesStatement.modifiers[0]?.kind !== ts.SyntaxKind.ExportKeyword ||
@@ -888,14 +786,15 @@ export function instrumentDevRscStylesheetModule(
     resourcesStatement.declarationList.declarations.length !== 1 ||
     !initializer ||
     !ts.isCallExpression(initializer) ||
-    initializer.arguments.length !== 4 ||
+    initializer.arguments.length !== 5 ||
     factory === undefined ||
-    (!ts.isArrowFunction(factory) && !ts.isFunctionExpression(factory)) ||
-    !isPinnedResourcesFactory(factory) ||
+    !ts.isArrowFunction(factory) ||
+    resourceFactorySignature(factory, source) !== pinnedResourcesFactory ||
     !identifierIs(initializer.arguments[0], reactBinding) ||
     !depsArgument ||
     !isPinnedDependencies(depsArgument) ||
     !identifierIs(initializer.arguments[2], cleanupBinding) ||
+    !identifierIs(initializer.arguments[4], resourceOptionsBinding) ||
     !(
       stringIs(initializer.arguments[3], 'vite-rsc/importer-resources') ||
       identifierIs(initializer.arguments[3], 'undefined')
@@ -903,7 +802,7 @@ export function instrumentDevRscStylesheetModule(
   ) {
     throw new Error(
       `[isr-engine] Unsupported @vitejs/plugin-rsc server stylesheet resource shape in ${id}. ` +
-        'Expected the pinned 0.5.39 Resources factory.'
+        `Expected the pinned ${PINNED_RSC_VERSION} Resources factory.`
     );
   }
 
@@ -932,6 +831,7 @@ export function Resources() {
     __isr_engine_prepare_styles(${depsCode}),
     ${cleanupCode},
     ${precedenceCode},
+    ${resourceOptionsBinding},
     __isr_engine_get_transport_media(),
   );
   return ${reactCode}.createElement(__isr_engine_RscResources);

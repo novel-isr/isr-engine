@@ -25,8 +25,8 @@ importers:
   .:
     dependencies:
       '@vitejs/plugin-rsc':
-        specifier: 0.5.39
-        version: 0.5.39(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))
+        specifier: 0.5.40
+        version: 0.5.40(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))
       chalk:
         specifier: ^6.0.1
         version: 6.0.1
@@ -1432,8 +1432,8 @@ packages:
     resolution: {integrity: sha512-XSZmOtMUbWCBIM+2BK134FyMFxmll1mW2mPLk/PSwYQYzGIPMgJAqL929U4qXVizLv7Xq5b7r41/o7Ombuwk0g==}
     engines: {node: ^18.18.0 || ^20.9.0 || >=21.1.0}
 
-  '@vitejs/plugin-rsc@0.5.39':
-    resolution: {integrity: sha512-hRa6CK119r1NkwgPWlPRiDP8e4rELCsIZwjGmQK0sOnayAkYPBkyJMip0GhYEt2ukBZaO0Uw3ICHHO9T692OFw==}
+  '@vitejs/plugin-rsc@0.5.40':
+    resolution: {integrity: sha512-m6MC+q9CuhmY/UOx8w/lpUasBEa0+yxjFZboPvgDkeRz+J+FL8g2vyXfoK/kErldv5NWDdtnkieuot/dPw0EYA==}
     peerDependencies:
       react: '*'
       react-dom: '*'
@@ -5472,7 +5472,7 @@ snapshots:
       '@typescript-eslint/types': 8.74.0
       eslint-visitor-keys: 5.0.1
 
-  '@vitejs/plugin-rsc@0.5.39(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))':
+  '@vitejs/plugin-rsc@0.5.40(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))':
     dependencies:
       '@rolldown/pluginutils': 1.1.1
       es-module-lexer: 3.0.5

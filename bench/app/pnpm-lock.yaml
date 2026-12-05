@@ -576,8 +576,8 @@ packages:
   '@types/sax@1.2.7':
     resolution: {integrity: sha512-rO73L89PJxeYM3s3pPPjiPgVVcymqU490g0YO5n5By0k2Erzj6tay/4lr1CHAAU4JyOWd1rpQ8bCf6cZfHU96A==}
 
-  '@vitejs/plugin-rsc@0.5.39':
-    resolution: {integrity: sha512-hRa6CK119r1NkwgPWlPRiDP8e4rELCsIZwjGmQK0sOnayAkYPBkyJMip0GhYEt2ukBZaO0Uw3ICHHO9T692OFw==}
+  '@vitejs/plugin-rsc@0.5.40':
+    resolution: {integrity: sha512-m6MC+q9CuhmY/UOx8w/lpUasBEa0+yxjFZboPvgDkeRz+J+FL8g2vyXfoK/kErldv5NWDdtnkieuot/dPw0EYA==}
     peerDependencies:
       react: '*'
       react-dom: '*'
@@ -1862,7 +1862,7 @@ snapshots:
     dependencies:
       '@types/node': 24.19.4
 
-  '@vitejs/plugin-rsc@0.5.39(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))':
+  '@vitejs/plugin-rsc@0.5.40(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))':
     dependencies:
       '@rolldown/pluginutils': 1.1.1
       es-module-lexer: 3.0.5
@@ -2202,7 +2202,7 @@ snapshots:
 
   isr-engine@file:../..(@types/node@24.19.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2)):
     dependencies:
-      '@vitejs/plugin-rsc': 0.5.39(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))
+      '@vitejs/plugin-rsc': 0.5.40(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(vite@8.4.0(@types/node@24.19.4)(esbuild@0.28.2)(sass-embedded@1.108.2)(sass@1.108.2))
       chalk: 6.0.1
       commander: 15.1.0
       compression: 1.8.2

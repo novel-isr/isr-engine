@@ -38,7 +38,7 @@ describe('stylesheet lifecycle ownership', () => {
     expect(packageJson.dependencies['rsc-html-stream']).toMatch(/^0\.0\.\d+$/);
     expect(packageJson.peerDependencies).not.toHaveProperty('react-server-dom-webpack');
     expect(packageJson.peerDependencies).not.toHaveProperty('rsc-html-stream');
-    expect(packageJson.dependencies['@vitejs/plugin-rsc']).toBe('0.5.39');
+    expect(packageJson.dependencies['@vitejs/plugin-rsc']).toBe('0.5.40');
     const pluginDir = dirname(
       createRequire(import.meta.url).resolve('@vitejs/plugin-rsc/package.json')
     );
