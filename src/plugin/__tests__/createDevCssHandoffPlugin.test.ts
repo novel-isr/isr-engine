@@ -24,27 +24,39 @@ describe('createDevCssLifecyclePlugins', () => {
   const pinnedRscRuntime = pathToFileURL(
     realpathSync(createRequire(import.meta.url).resolve('@vitejs/plugin-rsc/react/rsc/server'))
   ).href;
+  const pinnedRscCore = pathToFileURL(
+    realpathSync(createRequire(import.meta.url).resolve('@vitejs/plugin-rsc/core/rsc'))
+  ).href;
   const pinnedRscResources = (extraBody = '') => `
     import __vite_rsc_react__ from "react";
+    import { getResourceOptionsCallbackInternal as getOptions } from ${JSON.stringify(pinnedRscCore)};
     import RemoveDuplicateServerCss from "virtual:vite-rsc/remove-duplicate-server-css";
-    export const Resources = ((React, deps, RemoveDuplicateServerCss, precedence) => {
-      const element = React.createElement(React.Fragment, null, [...deps.css.map((href) => React.createElement("link", {
-          key: "css:" + href,
-          rel: "stylesheet",
-          crossOrigin: "anonymous",
-          ...precedence ? { precedence } : {},
-          href,
-          "data-rsc-css-href": href
-        })), RemoveDuplicateServerCss && React.createElement(RemoveDuplicateServerCss, { key: "remove-duplicate-css" })]);
+    export const Resources = ((React, deps, RemoveDuplicateServerCss, precedence, getResourceOptionsCallback) => {
+      let cachedNonce;
+      let cachedElement;
       return function Resources() {
         ${extraBody}
-        return element;
+        const nonce = getResourceOptionsCallback()?.()?.nonce;
+        if (!cachedElement || nonce !== cachedNonce) {
+          cachedElement = React.createElement(React.Fragment, null, [...deps.css.map((href) => React.createElement("link", {
+            key: "css:" + href,
+            rel: "stylesheet",
+            crossOrigin: "anonymous",
+            ...nonce ? { nonce } : {},
+            ...precedence ? { precedence } : {},
+            href,
+            "data-rsc-css-href": href
+          })), RemoveDuplicateServerCss && React.createElement(RemoveDuplicateServerCss, { key: "remove-duplicate-css" })]);
+          cachedNonce = nonce;
+        }
+        return cachedElement;
       };
     })(
       __vite_rsc_react__,
       { js: [], css: ["/src/Page.scss"] },
       RemoveDuplicateServerCss,
       "vite-rsc/importer-resources",
+      getOptions,
     );
   `;
 
@@ -130,6 +142,8 @@ describe('createDevCssLifecyclePlugins', () => {
     expect(result?.code).toContain('prepareDevStyleDependencies');
     expect(result?.code).toContain('getDevStyleTransportMedia');
     expect(result?.code).toContain('media: __isr_engine_transport_media');
+    expect(result?.code).toContain('...nonce ? { nonce } : {}');
+    expect(result?.code).toMatch(/getOptions,\s+__isr_engine_get_transport_media\(\)/);
     expect(result?.code).toContain('{ js: [], css: ["/src/Page.scss"] }');
     expect(result?.code).toContain('export function Resources()');
   });
@@ -173,6 +187,20 @@ describe('createDevCssLifecyclePlugins', () => {
     expect(() =>
       instrumentDevRscStylesheetModule(
         pinnedRscResources().replace('React.Fragment', '"main"'),
+        id,
+        'file:///engine/declarations.js'
+      )
+    ).toThrow(/unsupported @vitejs\/plugin-rsc server stylesheet resource shape/i);
+    expect(() =>
+      instrumentDevRscStylesheetModule(
+        pinnedRscResources().replace('return function Resources()', 'return\nfunction Resources()'),
+        id,
+        'file:///engine/declarations.js'
+      )
+    ).toThrow(/unsupported @vitejs\/plugin-rsc server stylesheet resource shape/i);
+    expect(() =>
+      instrumentDevRscStylesheetModule(
+        pinnedRscResources().replace(pinnedRscCore, 'file:///tmp/fake/plugin-rsc/dist/core/rsc.js'),
         id,
         'file:///engine/declarations.js'
       )

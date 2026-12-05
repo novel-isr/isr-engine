@@ -373,15 +373,16 @@ async function loadSource(
       real = await fs.realpath(resolved);
       if (!inside(root, real)) throw new ImageError(400, 'path traversal blocked');
     } catch (error) {
-      if (error instanceof ImageError || !server?.config) throw error;
+      if (error instanceof ImageError || !server?.environments?.client) throw error;
+      const { config } = server.environments.client;
       const candidate = pathname.startsWith('/@fs/')
         ? path.resolve(pathname.slice('/@fs'.length))
-        : path.resolve(server.config.root, pathname.replace(/^\//, ''));
+        : path.resolve(config.root, pathname.replace(/^\//, ''));
       // Vite's public API applies fs.strict/allow/deny, including its module safe paths.
-      if (!isFileLoadingAllowed(server.config, normalizePath(candidate)))
+      if (!isFileLoadingAllowed(config, normalizePath(candidate)))
         throw new ImageError(403, 'source access denied');
       real = await fs.realpath(candidate);
-      if (!isFileLoadingAllowed(server.config, normalizePath(real)))
+      if (!isFileLoadingAllowed(config, normalizePath(real)))
         throw new ImageError(403, 'source access denied');
     }
     const file = await fs.open(real, 'r');
