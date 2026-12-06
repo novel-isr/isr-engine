@@ -16,6 +16,7 @@ import {
   type TelemetryMeasureOptions,
   type TelemetryRuntimeHandle,
 } from '../../runtime/telemetry';
+import { describeLcp } from './lcpAttribution';
 
 export interface BrowserObservabilityUser {
   id?: string;
@@ -589,8 +590,15 @@ function installFallbackWebVitals(
 ): () => void {
   if (!isBrowser() || typeof PerformanceObserver === 'undefined') return () => {};
   const cleanups: Array<() => void> = [];
+  const nav = performance.getEntriesByType('navigation')[0] as
+    PerformanceNavigationTiming | undefined;
+  const originalPage = new URL(nav?.name || window.location.href, window.location.href);
+  const documentPath = toPagePath(originalPage, includeQueryString);
+  const documentHref = `${originalPage.origin}${documentPath}`;
   let cls = 0;
-  let lcp = 0;
+  let fcp: number | undefined;
+  let lcpEntry: Parameters<typeof describeLcp>[0] | undefined;
+  let lcpReported = false;
   let inp = 0;
   let inpEntry: (PerformanceEntry & Record<string, unknown>) | undefined;
 
@@ -607,6 +615,7 @@ function installFallbackWebVitals(
       });
       observer.observe({ type, buffered: true, ...options });
       cleanups.push(() => observer.disconnect());
+      return observer;
     } catch {
       /* Unsupported metric. */
     }
@@ -614,15 +623,17 @@ function installFallbackWebVitals(
 
   observe('paint', entry => {
     if (entry.name === 'first-contentful-paint') {
+      fcp = entry.startTime;
       base.enqueue({
         name: 'web_vital',
         properties: createWebVitalPayload('FCP', entry.startTime, includeQueryString, entry),
       });
     }
   });
-  observe('largest-contentful-paint', entry => {
-    lcp = entry.startTime;
-  });
+  const recordLcp = (entry: Parameters<typeof describeLcp>[0]) => {
+    if (!lcpReported && entry.startTime > 0) lcpEntry = entry;
+  };
+  const lcpObserver = observe('largest-contentful-paint', recordLcp);
   observe('layout-shift', entry => {
     if (entry.hadRecentInput !== true && typeof entry.value === 'number') {
       cls += entry.value;
@@ -646,10 +657,25 @@ function installFallbackWebVitals(
   );
 
   const flushFinalVitals = () => {
-    if (lcp > 0) {
+    // The final candidate may still be queued when the document becomes hidden.
+    for (const entry of lcpObserver?.takeRecords?.() ?? []) recordLcp(entry);
+    if (lcpEntry && !lcpReported) {
+      lcpReported = true;
+      lcpObserver?.disconnect();
       base.enqueue({
         name: 'web_vital',
-        properties: createWebVitalPayload('LCP', lcp, includeQueryString),
+        url: documentPath,
+        properties: {
+          ...createWebVitalPayload('LCP', lcpEntry.startTime, includeQueryString),
+          path: documentPath,
+          href: documentHref,
+          lcpAttribution: describeLcp(
+            lcpEntry,
+            nav,
+            fcp,
+            performance.getEntriesByType('resource') as PerformanceResourceTiming[]
+          ),
+        },
       });
     }
     if (inp > 0) {
@@ -664,10 +690,9 @@ function installFallbackWebVitals(
         properties: createWebVitalPayload('CLS', cls, includeQueryString),
       });
     }
+    void base.flush({ beacon: true });
   };
 
-  const nav = performance.getEntriesByType('navigation')[0] as
-    PerformanceNavigationTiming | undefined;
   if (nav) {
     base.enqueue({
       name: 'web_vital',

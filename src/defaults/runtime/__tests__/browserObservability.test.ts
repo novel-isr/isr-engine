@@ -4,6 +4,7 @@ import {
   resolveIgnorePatterns,
   shouldIgnore,
 } from '../browserObservability';
+import { describeLcp } from '../lcpAttribution';
 import {
   capture,
   getTelemetry,
@@ -622,6 +623,105 @@ describe('installBrowserObservability', () => {
         }),
       ])
     );
+  });
+
+  it('attributes the final LCP to its document, image and bounded blocking styles without sending it twice', async () => {
+    const listeners = installBrowserGlobals();
+    const observers = installPerformanceObserverGlobals();
+    const image = 'https://example.com/hero.webp?secret=1#fragment';
+    const style = (file: string, end: number, blocking: string = 'blocking') =>
+      perfEntry({
+        name: `https://example.com/${file}.css?token=secret`,
+        initiatorType: 'link',
+        renderBlockingStatus: blocking,
+        startTime: 600,
+        responseEnd: end,
+      });
+    vi.stubGlobal('performance', {
+      getEntriesByType: (type: string) =>
+        type === 'navigation'
+          ? [{ name: 'https://example.com/', responseStart: 400 }]
+          : [
+              perfEntry({ name: image, requestStart: 850, startTime: 800, responseEnd: 1450 }),
+              style('a', 700),
+              style('b', 900),
+              style('c', 1050),
+              style('d', 1120),
+              style('late', 3000),
+              style('non-blocking', 1900, 'non-blocking'),
+            ],
+    });
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const handle = await installBrowserObservability({
+      app: 'test-blog',
+      analytics: {
+        endpoint: '/analytics',
+        batchSize: 50,
+        webVitals: true,
+        trackInitialPage: false,
+      },
+      errorReporting: false,
+    });
+
+    observers.get('paint')?.([perfEntry({ name: 'first-contentful-paint', startTime: 900 })]);
+    observers.get('largest-contentful-paint')?.([
+      perfEntry({ startTime: 1000 }),
+      perfEntry({ startTime: 2000, url: image, element: { tagName: 'IMG', id: 'hero' } }),
+    ]);
+    Object.assign(window.location, { pathname: '/other', href: 'https://example.com/other' });
+    Object.assign(document, { visibilityState: 'hidden' });
+    listeners.visibilitychange?.({ type: 'visibilitychange' } as Event);
+    listeners.pagehide?.({ type: 'pagehide' } as Event);
+    await handle.flush();
+
+    const entries = fetchMock.mock.calls.flatMap(
+      call => JSON.parse(call[1]?.body as string).events
+    );
+    expect(entries.filter(entry => entry.properties.name === 'LCP')).toEqual([
+      expect.objectContaining({
+        url: '/',
+        properties: expect.objectContaining({
+          name: 'LCP',
+          value: 2000,
+          path: '/',
+          lcpAttribution: {
+            element: 'img#hero',
+            resourceUrl: 'https://example.com/hero.webp',
+            ttfbMs: 400,
+            fcpMs: 900,
+            resourceDelayMs: 450,
+            resourceDurationMs: 600,
+            renderDelayMs: 550,
+            blockingStylesheets: [
+              { url: 'https://example.com/d.css', startMs: 600, endMs: 1120 },
+              { url: 'https://example.com/c.css', startMs: 600, endMs: 1050 },
+              { url: 'https://example.com/b.css', startMs: 600, endMs: 900 },
+            ],
+          },
+        }),
+      }),
+    ]);
+  });
+
+  it('keeps text rendering and unavailable image timings distinct', () => {
+    const nav = { responseStart: 400 } as PerformanceNavigationTiming;
+    const paint = perfEntry({ startTime: 1500 });
+    const text = describeLcp(paint, nav, 1000, []);
+    expect(text).toMatchObject({ ttfbMs: 400, renderDelayMs: 1100 });
+    expect(text).not.toHaveProperty('resourceDurationMs');
+    const unobservedImage = describeLcp(
+      { ...paint, url: 'https://cdn.example/hero.webp' },
+      nav,
+      1000,
+      []
+    );
+    expect(unobservedImage).toMatchObject({
+      resourceUrl: 'https://cdn.example/hero.webp',
+      afterTtfbMs: 1100,
+    });
+    expect(unobservedImage).not.toHaveProperty('renderDelayMs');
+    expect(describeLcp(paint, undefined, undefined, [])).not.toHaveProperty('renderDelayMs');
   });
 
   it('retries failed endpoint uploads with backoff without blocking the page', async () => {
