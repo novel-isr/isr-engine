@@ -1,6 +1,6 @@
 # isr-engine
 
-基于 Vite 与 React Server Components 的页面渲染编排层，提供按路由配置的 ISR、SSG、SSR、缓存失效和渲染失败恢复。Flight 编译与传输由 `@vitejs/plugin-rsc` 处理。
+isr-engine 是基于 Vite 和 React Server Components 的增量静态再生（ISR）引擎。它缓存页面 HTML 和 Flight 响应，支持在返回已有页面的同时后台重新生成，也支持按路径或标签使缓存失效。各路由可以选择 ISR、静态站点生成（SSG）或按请求服务端渲染（SSR）。Flight 编译与传输由 `@vitejs/plugin-rsc` 处理。
 
 ## 运行要求与安装
 
