@@ -157,7 +157,7 @@
     "globals": "^17.14.0",
     "happy-dom": "^21.0.4",
     "husky": "^9.1.7",
-    "ioredis-mock": "^8.9.0",
+    "ioredis-mock": "^9.0.0",
     "miniflare": "4.20260730.0",
     "prettier": "^3.10.1",
     "puppeteer-core": "25.19.0",
