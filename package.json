@@ -160,7 +160,7 @@
     "ioredis-mock": "^8.9.0",
     "miniflare": "4.20260730.0",
     "prettier": "^3.10.1",
-    "puppeteer-core": "25.19.0",
+    "puppeteer-core": "26.0.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "rimraf": "^6.1.4",
