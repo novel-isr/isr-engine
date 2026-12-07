@@ -277,6 +277,10 @@ export default createOtelServerHooks({ tracer: trace.getTracer('my-app') });
 - `isr_l2_read_timeouts_total` —— L2 (Redis) 读超时被降级为 miss 的次数，区分「真 miss」vs「Redis 抖动」
 - `isr_process_*` 默认采集（CPU / RSS / event loop lag）
 
+使用 `server.ops.metrics.profiles` 为仪表盘声明所需的指标族，抓取 `/metrics?profile=<name>` 时只采集对应指标。完整 Prometheus 抓取使用 `/metrics`，两种请求共用运维认证和限流。配置项使用指标族名称，例如 `isr_http_request_duration_seconds`，并包含该直方图的桶、计数与总和。
+
+对动态 slug 较多的站点，可以用 `server.ops.metrics.routeLabel` 将请求路径映射到有限的路由模板。这个映射仅用于 HTTP 指标的 `route` 标签，实际路由与缓存键仍使用请求自身的路径。
+
 业务自家 metric 可注册到同一 registry：
 
 ```ts

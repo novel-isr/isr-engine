@@ -8,6 +8,7 @@
  *   - 默认采集 process_*（CPU / RSS / event-loop lag）—— 一行 collectDefaultMetrics
  */
 import { Counter, Histogram, Gauge, Registry, collectDefaultMetrics } from 'prom-client';
+import type { ServerResponse } from 'node:http';
 import { setRevalidationMetricRecorder } from '../rsc/revalidationMetrics';
 
 export const promRegistry = new Registry();
@@ -168,6 +169,46 @@ export function recordHttpRequest(opts: {
     opts.durationMs / 1000
   );
   if (opts.cache) cacheHitsTotal.inc({ status: opts.cache });
+}
+
+export async function sendPrometheusMetrics(
+  url: string,
+  res: Pick<ServerResponse, 'statusCode' | 'setHeader'> & { end(body?: string): void },
+  profiles?: Readonly<Record<string, readonly string[]>>
+): Promise<void> {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', promRegistry.contentType);
+  const queryIndex = url.indexOf('?');
+  const selected =
+    queryIndex < 0 ? [] : new URLSearchParams(url.slice(queryIndex + 1)).getAll('profile');
+  if (selected.length > 1) {
+    res.statusCode = 400;
+    res.end('Specify a single metrics profile\n');
+    return;
+  }
+  const profile = selected[0];
+  const families =
+    profile !== undefined && profiles && Object.hasOwn(profiles, profile)
+      ? profiles[profile]
+      : undefined;
+  if (profile !== undefined && !families) {
+    res.statusCode = 404;
+    res.end('Metrics profile not found\n');
+    return;
+  }
+
+  try {
+    if (!families) {
+      res.end(await promRegistry.metrics());
+      return;
+    }
+    const names = [...new Set(families)].filter(name => promRegistry.getSingleMetric(name));
+    const lines = await Promise.all(names.map(name => promRegistry.getSingleMetricAsString(name)));
+    res.end(`${lines.join('\n\n')}\n`);
+  } catch {
+    res.statusCode = 500;
+    res.end('Metrics export failed\n');
+  }
 }
 
 export interface PrometheusMetricsMiddlewareOptions {

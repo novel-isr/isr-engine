@@ -43,7 +43,7 @@ import { assertCacheDuration, resolveCacheDurations } from '../utils/cacheDurati
 import { LRUCache } from 'lru-cache';
 import { createMemoryCacheStore, type IsrCacheStore, type IsrCachedEntry } from './isrCacheStore';
 import {
-  promRegistry,
+  sendPrometheusMetrics,
   recordHttpRequest,
   cacheEntriesGauge,
   cacheRevalidatingGauge,
@@ -661,6 +661,7 @@ export function createIsrCacheHandler(
       variantCookieName,
       i18n: config?.runtime?.i18n,
       hostIsolation,
+      metricRouteLabel: config?.server?.ops?.metrics?.routeLabel,
       cacheKeyPrefix,
       inflightRegens,
       singleflightWaitMs,
@@ -831,20 +832,19 @@ export function createIsrCacheMiddleware(
           handler = nextHandler;
           server.middlewares.use((req, res, next) => {
             if (handler !== nextHandler) return next();
-            if (opsConfig.metrics.enabled && req.url === '/metrics' && req.method === 'GET') {
+            if (
+              opsConfig.metrics.enabled &&
+              stripQuery(req.url ?? '') === '/metrics' &&
+              req.method === 'GET'
+            ) {
               opsLimiter(req as never, res as never, error => {
                 if (error) return next(error);
                 metricsAuth(req as never, res as never, () => {
-                  promRegistry
-                    .metrics()
-                    .then(body => {
-                      res.setHeader('content-type', promRegistry.contentType);
-                      res.end(body);
-                    })
-                    .catch(err => {
-                      res.statusCode = 500;
-                      res.end(`metrics error: ${String(err)}`);
-                    });
+                  void sendPrometheusMetrics(
+                    req.url ?? '/metrics',
+                    res,
+                    resolvedConfig?.server?.ops?.metrics?.profiles
+                  );
                 });
               });
               return;
@@ -885,6 +885,7 @@ interface HandleContext {
   variantCookieName: string;
   i18n?: I18nConfig;
   hostIsolation: boolean;
+  metricRouteLabel?: (pathname: string) => string;
   cacheKeyPrefix: string;
   inflightRegens: Map<string, { promise: Promise<void>; resolve: () => void }>;
   singleflightWaitMs: number;
@@ -974,7 +975,7 @@ async function handleRequest(
       const mode = String(res.getHeader('X-Resolved-Mode') || 'unknown');
       recordHttpRequest({
         method,
-        route,
+        route: ctx.metricRouteLabel?.(route) ?? route,
         status: res.statusCode,
         mode,
         cache,

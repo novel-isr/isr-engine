@@ -20,7 +20,7 @@ import {
   type IsrCacheMiddlewareOptions,
 } from '../isrCacheMiddleware';
 import { createMemoryCacheStore, type IsrCacheStore, type IsrCachedEntry } from '../isrCacheStore';
-import { l2ReadTimeoutsTotal } from '../../metrics/PromMetrics';
+import { l2ReadTimeoutsTotal, promRegistry } from '../../metrics/PromMetrics';
 import { revalidatePath } from '../../rsc/revalidate';
 import { requestContext } from '../../context/RequestContext';
 
@@ -69,6 +69,28 @@ async function teardown(fx: TestFixture): Promise<void> {
     fx.server.close(err => (err ? reject(err) : resolve()))
   );
 }
+
+it('uses bounded metric labels without merging ISR cache keys', async () => {
+  const fx = await startFixture(
+    {},
+    {
+      renderMode: 'isr',
+      server: { ops: { metrics: { routeLabel: () => '/metered-test/:slug' } } },
+    }
+  );
+  try {
+    for (const slug of ['first-post', 'second-post']) {
+      const response = await fetch(`${fx.baseUrl}/metered-test/${slug}`);
+      expect(response.headers.get('x-cache-status')).toBe('MISS');
+      await response.arrayBuffer();
+    }
+    const text = await promRegistry.getSingleMetricAsString('isr_http_requests_total');
+    expect(text).toMatch(/route="\/metered-test\/:slug"[^}]*cache="MISS"\} 2/);
+    expect(text).not.toMatch(/\/metered-test\/(?:first|second)-post/);
+  } finally {
+    await teardown(fx);
+  }
+});
 
 /** 简单 HTTP GET helper —— 返回 body + 关键响应头 */
 async function httpGet(

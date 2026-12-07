@@ -566,6 +566,10 @@ export interface ISRConfig {
       metrics: {
         enabled: boolean;
         public: boolean;
+        /** Named metric families exported by /metrics?profile=<name>. */
+        profiles?: Readonly<Record<string, readonly string[]>>;
+        /** Map paths to a finite set of labels for HTTP counters and histograms. */
+        routeLabel?: (pathname: string) => string;
       };
       inventory: {
         enabled: boolean;

@@ -6,7 +6,7 @@
  *   - registry 输出 Prometheus 文本格式
  *   - 桶覆盖 1ms - 5s 范围
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   promRegistry,
   recordHttpRequest,
@@ -18,7 +18,31 @@ import {
   normalizeRoute,
   addRouteNormalizeRule,
   createPrometheusMetricsMiddleware,
+  sendPrometheusMetrics,
 } from '../PromMetrics';
+
+it('exports configured families without invoking collectors outside the metrics profile', async () => {
+  const profiles = { dashboard: ['isr_http_requests_total', 'optional_app_metric'] };
+  const response = { statusCode: 200, setHeader: vi.fn(), end: vi.fn() };
+  const collect = vi.spyOn(promRegistry, 'metrics');
+  try {
+    await sendPrometheusMetrics('/metrics?profile=dashboard', response, profiles);
+    expect(response.statusCode).toBe(200);
+    expect(response.end).toHaveBeenCalledWith(
+      expect.stringContaining('# TYPE isr_http_requests_total counter')
+    );
+    expect(response.end.mock.calls[0][0]).not.toContain('isr_http_request_duration_seconds');
+    expect(collect).not.toHaveBeenCalled();
+
+    await sendPrometheusMetrics('/metrics?profile=constructor', response, profiles);
+    expect(response.statusCode).toBe(404);
+    await sendPrometheusMetrics('/metrics?profile=dashboard&profile=other', response, profiles);
+    expect(response.statusCode).toBe(400);
+    expect(collect).not.toHaveBeenCalled();
+  } finally {
+    collect.mockRestore();
+  }
+});
 
 describe('PromMetrics', () => {
   it('recordHttpRequest 增长 isr_http_requests_total', async () => {

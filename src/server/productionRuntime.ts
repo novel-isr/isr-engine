@@ -21,7 +21,7 @@ import { SEOEngine } from '@/engine/seo/SEOEngine';
 import { resolveSeoConfig, resolveSitemapLastModified } from '@/engine/seo/resolveSeoConfig';
 import { resolveExposureQueue, type ExposureQueueInstance } from '@/experiments/ExposureQueue';
 import { resolveManifestLoader, type ManifestLoaderInstance } from '@/experiments/ManifestLoader';
-import { promRegistry } from '@/metrics/PromMetrics';
+import { sendPrometheusMetrics } from '@/metrics/PromMetrics';
 import { createABVariantMiddleware } from '@/middlewares/ABVariantMiddleware';
 import { createLocaleRedirectMiddleware } from '@/middlewares/LocaleRedirect';
 import { resolveI18nConfig } from '@/runtime/i18n';
@@ -532,17 +532,7 @@ export async function createProductionRuntime(
         '/metrics',
         getOpsRequestLimiter(opsConfig),
         createOpsAuthMiddleware('metrics', opsConfig),
-        async (_req, res) => {
-          try {
-            res.set('content-type', promRegistry.contentType);
-            res.end(await promRegistry.metrics());
-          } catch (err) {
-            res
-              .status(500)
-              .type('text/plain')
-              .end(`metrics error: ${String(err)}`);
-          }
-        }
+        (req, res) => sendPrometheusMetrics(req.url, res, config.server.ops?.metrics?.profiles)
       );
     }
 
