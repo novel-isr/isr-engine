@@ -24,7 +24,7 @@ end
 requireKind(KEYS[1], 'hash')
 requireKind(KEYS[2], 'hash')
 requireKind(KEYS[3], 'zset')
-if #KEYS == 4 then requireKind(KEYS[4], 'hash') end
+if #KEYS >= 4 then requireKind(KEYS[4], 'hash') end
 local function initialize(newIncarnation)
   redis.call('DEL', KEYS[2], KEYS[3])
   redis.call('HDEL', KEYS[1], 'contentRevision', 'previousContentRevision', 'contentPublication')
@@ -61,9 +61,7 @@ local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 `;
 
-const CAPTURE =
-  PRELUDE +
-  `
+const LEASE_FIELDS = `
 return {
   incarnation,
   revision,
@@ -71,6 +69,29 @@ return {
   redis.call('HGET', KEYS[1], 'previousContentRevision') or '',
   redis.call('HGET', KEYS[1], 'contentPublication') or ''
 }
+`;
+const CAPTURE = PRELUDE + LEASE_FIELDS;
+// Invalidation advances the durable revision. A new render can take over
+// immediately without waiting for an obsolete owner or a pub/sub message.
+const CLAIM =
+  PRELUDE +
+  `
+local epoch = incarnation .. ':' .. revision .. ':'
+local held = redis.call('GET', KEYS[5])
+if held and string.sub(held, 1, #epoch) == epoch then return {} end
+redis.call('SET', KEYS[5], epoch .. ARGV[2], 'PX', ARGV[3])
+` +
+  LEASE_FIELDS;
+const RENEW =
+  PRELUDE +
+  `
+if ARGV[2] ~= incarnation or ARGV[3] ~= revision then return 0 end
+if redis.call('GET', KEYS[5]) ~= ARGV[4] then return 0 end
+return redis.call('PEXPIRE', KEYS[5], ARGV[5])
+`;
+const RELEASE = `
+if redis.call('GET', KEYS[5]) == ARGV[2] then return redis.call('DEL', KEYS[5]) end
+return 0
 `;
 const READ =
   PRELUDE +
@@ -97,6 +118,7 @@ const COMMIT =
   PRELUDE +
   `
 if ARGV[2] ~= incarnation or ARGV[3] ~= revision then return 0 end
+if ARGV[11] ~= '' and redis.call('GET', KEYS[5]) ~= ARGV[11] then return 0 end
 if ARGV[9] == 'seed' or tonumber(ARGV[10]) then
   local scan = redis.call('HSCAN', KEYS[1], redis.call('HGET', KEYS[1], 'seedCursor') or '0', 'MATCH', 'seed:*', 'COUNT', 128)
   redis.call('HSET', KEYS[1], 'seedCursor', scan[1])
@@ -120,6 +142,7 @@ elseif tonumber(ARGV[10]) and tonumber(ARGV[10]) > now then
   local previous = tonumber(redis.call('HGET', KEYS[1], 'seed:' .. ARGV[8])) or 0
   redis.call('HSET', KEYS[1], 'seed:' .. ARGV[8], tostring(math.max(previous, tonumber(ARGV[10]))))
 end
+if ARGV[11] ~= '' then redis.call('DEL', KEYS[5]) end
 return 1
 `;
 const INVALIDATE =
@@ -155,6 +178,13 @@ initialize(ARGV[2])
 return 1
 `;
 
+// Redis identifies cached Lua by its SHA-1 digest. Only these constant scripts are hashed.
+const scriptIds = new Map(
+  [CAPTURE, CLAIM, RENEW, RELEASE, READ, COMMIT, INVALIDATE, CLEAR].map(script => [
+    script,
+    createHash('sha1').update(script).digest('hex'),
+  ])
+);
 /** Atomic response protocol, separate from the generic adapter's fallback policy. */
 export class RedisResponseCacheBackend implements ResponseCacheBackend {
   readonly maxTtlMs = MAX_RESPONSE_TTL_MS;
@@ -185,11 +215,58 @@ export class RedisResponseCacheBackend implements ResponseCacheBackend {
     if (this.destroyed) throw new Error('response cache backend is closed');
     const client = await this.connection();
     const keys = key === undefined ? this.keys : [...this.keys, this.entryKey(key)];
-    return client.eval(script, keys.length, ...keys, randomUUID(), ...args);
+    if (
+      key !== undefined &&
+      (script === CLAIM || script === RENEW || script === RELEASE || (script === COMMIT && args[9]))
+    ) {
+      keys.push(this.prefix + 'render:' + this.digest(key));
+    }
+    const id = scriptIds.get(script);
+    const nonce = randomUUID();
+    if (id) {
+      try {
+        return await client.evalsha(id, keys.length, ...keys, nonce, ...args);
+      } catch (error) {
+        // Only replay when Redis explicitly guarantees no execution. Network
+        // failures may have occurred after an invalidation already committed.
+        if (!(error instanceof Error && /^NOSCRIPT\b/.test(error.message))) throw error;
+      }
+    }
+    return client.eval(script, keys.length, ...keys, nonce, ...args);
   }
 
   async capture(): Promise<CacheRenderLease> {
-    const result = (await this.execute(CAPTURE, undefined, [])) as string[];
+    return this.lease((await this.execute(CAPTURE, undefined, [])) as string[]);
+  }
+
+  async claim(key: string, ttlMs: number): Promise<CacheRenderLease | null> {
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_RESPONSE_TTL_MS)
+      throw new RangeError('invalid render reservation TTL');
+    const token = randomUUID();
+    const data = (await this.execute(CLAIM, key, [token, String(ttlMs)])) as string[];
+    if (!data.length) return null;
+    return { ...this.lease(data), owner: [data[0], data[1], token].join(':') };
+  }
+
+  async renew(key: string, lease: CacheRenderLease, ttlMs: number): Promise<boolean> {
+    if (!lease.owner) return false;
+    if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_RESPONSE_TTL_MS)
+      throw new RangeError('invalid render reservation TTL');
+    return (
+      (await this.execute(RENEW, key, [
+        lease.incarnation,
+        lease.revision,
+        lease.owner,
+        String(ttlMs),
+      ])) === 1
+    );
+  }
+
+  async release(key: string, lease: CacheRenderLease): Promise<void> {
+    if (lease.owner) await this.execute(RELEASE, key, [lease.owner]);
+  }
+
+  private lease(result: string[]): CacheRenderLease {
     return {
       incarnation: result[0],
       revision: result[1],
@@ -243,6 +320,7 @@ export class RedisResponseCacheBackend implements ResponseCacheBackend {
         key,
         admission,
         staticSeedUntil === undefined ? '' : String(staticSeedUntil),
+        lease.owner ?? '',
       ])) === 1
     );
   }

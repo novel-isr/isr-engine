@@ -80,7 +80,7 @@ describe('development style navigation lifecycle', () => {
     expect(adopted).not.toBeNull();
     expect(bootstrap.isConnected).toBe(true);
 
-    adopted!.dispatchEvent(new window.Event('load'));
+    adopted!.dispatchEvent(new document.defaultView!.Event('load'));
     const styleIds = await preparation;
 
     expect(styleIds).toEqual(['/src/ServerOnly.scss']);
@@ -206,7 +206,9 @@ describe('development style navigation lifecycle', () => {
         applied.push(value);
         return value;
       },
-      (_value, generation) => lifecycle.prepareTree(generation!, ['/src/B.scss'])
+      async (_value, generation) => {
+        await lifecycle.prepareTree(generation!, ['/src/B.scss']);
+      }
     );
     await Promise.resolve();
     expect(document.querySelector('link[rel="preload"][href*="/src/B.scss"]')).not.toBeNull();
@@ -219,7 +221,9 @@ describe('development style navigation lifecycle', () => {
           applied.push(value);
           return value;
         },
-        (_value, generation) => lifecycle.prepareTree(generation!, ['/src/C.scss'])
+        async (_value, generation) => {
+          await lifecycle.prepareTree(generation!, ['/src/C.scss']);
+        }
       )
     ).resolves.toEqual({ status: 'applied', value: 'C', generation: 2 });
 
@@ -416,7 +420,9 @@ describe('development style navigation lifecycle', () => {
       (value, generation) => {
         return { value, generation: generation! };
       },
-      (_value, generation) => lifecycle.prepareTree(generation!, ['/src/B.scss'])
+      async (_value, generation) => {
+        await lifecycle.prepareTree(generation!, ['/src/B.scss']);
+      }
     );
     expect(b.status).toBe('applied');
     if (b.status !== 'applied') throw new Error('B should be accepted');
@@ -429,7 +435,9 @@ describe('development style navigation lifecycle', () => {
       (value, generation) => {
         return { value, generation: generation! };
       },
-      (_value, generation) => lifecycle.prepareTree(generation!, ['/src/C.scss'])
+      async (_value, generation) => {
+        await lifecycle.prepareTree(generation!, ['/src/C.scss']);
+      }
     );
     expect(c.status).toBe('applied');
     if (c.status !== 'applied') throw new Error('C should be accepted');

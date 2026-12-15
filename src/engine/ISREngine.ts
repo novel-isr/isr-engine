@@ -25,7 +25,6 @@ import { Logger } from '../logger/Logger';
 import { CacheCleanup } from '../utils/CacheCleanup';
 import { isDev } from '../config/getStatus';
 
-import { scanProject } from '@/discovery';
 import { startAppServer, shutdownServer, type ServerContext } from '@/server';
 import { ISRRoutes } from '@/isr/ISRRoutes';
 
@@ -76,6 +75,7 @@ export default class ISREngine {
 
     // 2. 项目扫描（路由/组件发现）—— virtual:isr-routes 和 sitemap 依赖
     this.logger.info('🔍 开始项目扫描...');
+    const { scanProject } = await import('@/discovery/scan');
     const scanResult = await scanProject(process.cwd());
     this.logger.info(
       `✅ 自动发现 ${scanResult.routes.pages.length} 个页面路由, ${scanResult.routes.apis.length} 个 API 路由`

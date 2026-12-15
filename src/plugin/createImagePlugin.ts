@@ -16,7 +16,7 @@ import { resolveImageOptions } from '../config/resolveImageOptions';
 import { fetchRemoteImage, ImageSourceError } from './remoteImageSource';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { isFileLoadingAllowed, normalizePath, type Plugin, type ViteDevServer } from 'vite';
+import type { Plugin, ViteDevServer } from 'vite';
 import { LRUCache } from 'lru-cache';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Connect } from 'vite';
@@ -374,6 +374,7 @@ async function loadSource(
       if (!inside(root, real)) throw new ImageError(400, 'path traversal blocked');
     } catch (error) {
       if (error instanceof ImageError || !server?.environments?.client) throw error;
+      const { isFileLoadingAllowed, normalizePath } = await import('vite');
       const { config } = server.environments.client;
       const candidate = pathname.startsWith('/@fs/')
         ? path.resolve(pathname.slice('/@fs'.length))

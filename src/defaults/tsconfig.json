@@ -3,6 +3,10 @@
   "compilerOptions": {
     "rootDir": "../..",
     "noEmit": true,
+    "paths": {
+      "@/*": ["../*"],
+      "isr-engine/adapters/observability": ["../adapters/observability/index.ts"]
+    },
     "types": ["node", "vite/client"]
   },
   "include": ["./**/*.ts", "./**/*.tsx", "./types.d.ts"],

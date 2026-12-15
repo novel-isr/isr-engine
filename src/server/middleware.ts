@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import express, { type RequestHandler, type Request, type Response } from 'express';
 import compression from 'compression';
+import { createReplayEncoder } from './compressedReplay';
 import helmet from 'helmet';
 import type { ServerContext } from './types';
 import { resolveFrameOrigins } from '../config/resolveFrameOrigins';
@@ -139,11 +140,8 @@ export function createSecurityMiddleware(
 }
 
 /**
- * 创建压缩中间件 —— streaming-safe gzip/deflate
- *
- * 策略（行业事实标准）：
- *   - Node 进程内只做 streaming-safe gzip/deflate
- *   - Brotli 放到 CDN / Nginx / Edge 层做，避免 Node 端为追求 br 缓冲整包，破坏 SSR/RSC 流式输出
+ * 压缩中间件。首次渲染和不符合复用条件的响应继续由 compression 流式处理。
+ *   - 缓存命中可复用 gzip 或 Brotli，带动态 nonce 的 HTML 仅复用 gzip 静态片段。
  *   - HEAD/204/304 / 已压缩 / 小于阈值 → 不压缩
  *
  * 注意：
@@ -156,9 +154,15 @@ export function createCompressionMiddleware(
     level?: number;
   } = {}
 ): RequestHandler {
+  const { threshold = 1024, level = 6 } = options;
+  const attachEncoder = createReplayEncoder(threshold, level);
   const compress = compression({
-    threshold: options.threshold ?? 1024,
-    level: options.level ?? 6,
+    threshold,
+    level,
+    // Keep the 32 KiB history for large pages. A smaller hash table cuts
+    // native deflate state by 96 KiB per active gzip/deflate stream.
+    memLevel: 6,
+    chunkSize: 8192,
     filter: (req: Request, res: Response) => {
       const contentType = String(res.getHeader('Content-Type') || '');
       if (contentType.includes('text/event-stream')) {
@@ -169,6 +173,7 @@ export function createCompressionMiddleware(
   });
 
   return (req, res, next) => {
+    if (req.method === 'GET') attachEncoder(res);
     const nativeEnd = res.end;
     compress(req, res, () => {
       const compressedEnd = res.end;

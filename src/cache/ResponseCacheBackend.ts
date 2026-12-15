@@ -1,5 +1,7 @@
 /** A render lease is acquired before origin work and consumed by an atomic commit. */
 export interface CacheRenderLease {
+  /** Set only when the caller holds a key-scoped, expiring render reservation. */
+  owner?: string;
   incarnation: string;
   revision: string;
   /** Durable revisions at the two latest publications, if the backend tracks them. */
@@ -18,6 +20,9 @@ export interface ResponseCacheSnapshot {
 export interface ResponseCacheBackend {
   readonly maxTtlMs: number;
   capture(): Promise<CacheRenderLease>;
+  claim?(key: string, ttlMs: number): Promise<CacheRenderLease | null>;
+  renew?(key: string, lease: CacheRenderLease, ttlMs: number): Promise<boolean>;
+  release?(key: string, lease: CacheRenderLease): Promise<void>;
   read(key: string, cached?: ResponseCacheSnapshot): Promise<ResponseCacheSnapshot>;
   commit(
     key: string,

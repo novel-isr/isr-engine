@@ -105,3 +105,78 @@ describe('injectHeadExtras', () => {
     expect(out).toContain(tricky);
   });
 });
+
+it('preserves a split UTF-8 code point immediately after the insertion point', async () => {
+  const bytes = enc.encode('<head></head>🌍内容');
+  const source = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(bytes.subarray(0, 15));
+      c.enqueue(bytes.subarray(15));
+      c.close();
+    },
+  });
+  expect(await streamToString(injectHeadExtras(source, SCRIPT))).toBe(
+    '<head>\n    ' + SCRIPT + '\n  </head>🌍内容'
+  );
+});
+
+it('inserts SEO and custom markup once when every byte arrives separately', async () => {
+  const bytes = enc.encode(
+    '<html><HEAD lang="zh"><title>中文🌍</title></HEAD><body>正文</body></html>'
+  );
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      controller.close();
+    },
+  });
+  const seo = '<meta name="description" content="摘要">';
+  const extra = '<script>const tag = "</head>";</script>';
+  const output = await new Response(injectHeadExtras(source, extra, seo)).text();
+  expect(output).toBe(
+    `<html><HEAD lang="zh">\n    ${seo}\n<title>中文🌍</title>\n    ${extra}\n  </HEAD><body>正文</body></html>`
+  );
+});
+
+it('does not pull a render until the HTTP consumer requests a frame', async () => {
+  let pulls = 0;
+  let reason: unknown;
+  const source = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls++;
+        controller.enqueue(enc.encode('<head></head>'));
+      },
+      cancel(cause) {
+        reason = cause;
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  const output = injectHeadExtras(source, SCRIPT);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(pulls).toBe(0);
+  const reader = output.getReader();
+  await reader.read();
+  expect(pulls).toBe(1);
+  await reader.cancel('client disconnected');
+  expect(reason).toBe('client disconnected');
+  expect(source.locked).toBe(false);
+});
+
+it('stops scanning at a body or fragment root without holding back output', async () => {
+  for (const start of ['<main>', '<div id="root">', '<!DOCTYPE html><html><body>']) {
+    const first = enc.encode(start + '正文'.repeat(140));
+    const source = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(first);
+        c.enqueue(enc.encode('<template><head></head></template>'));
+        c.close();
+      },
+    });
+    const reader = injectHeadExtras(source, SCRIPT, '<title>news</title>').getReader();
+    expect((await reader.read()).value === first).toBe(true);
+    expect(dec.decode((await reader.read()).value)).toBe('<template><head></head></template>');
+    expect((await reader.read()).done).toBe(true);
+  }
+});

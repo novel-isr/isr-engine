@@ -308,3 +308,73 @@ it('settles the disconnected handler without waiting for a late response cancel 
     expect(errors).toEqual([]);
   });
 });
+
+it.each([48, 320, 1200])(
+  'preserves FIFO order and request context during a burst of %i SSR starts',
+  async size => {
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    const { IncomingMessage, ServerResponse } = await import('node:http');
+    const { Socket } = await import('node:net');
+    const context = new AsyncLocalStorage<number>();
+    const starts: Array<[string, number | undefined]> = [];
+    const stop = new Error('test end');
+    const failures: unknown[] = [];
+    const bridge = createProductionRequestHandler(
+      async req => {
+        starts.push([new URL(req.url).pathname, context.getStore()]);
+        throw stop;
+      },
+      (error, _req, res) => {
+        if (error !== stop) failures.push(error);
+        res.emit('close');
+      }
+    );
+    const peers = Array.from({ length: size }, (_, i) => {
+      const req = new IncomingMessage(new Socket()) as express.Request;
+      req.method = 'GET';
+      req.url = '/' + i;
+      const res = new ServerResponse(req) as express.Response;
+      res.setHeader('X-Resolved-Mode', 'ssr');
+      const done = context.run(i, () => bridge(req, res, () => {}));
+      return { res, done };
+    });
+    const direct = starts.length;
+    peers[size - 1].res.emit('close');
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const first = starts.length;
+    await Promise.all(peers.map(x => x.done));
+    expect(failures).toEqual([]);
+    expect(direct).toBeGreaterThanOrEqual(10);
+    expect(first).toBeGreaterThan(direct);
+    expect(first).toBeLessThan(size - 1);
+    expect(starts).toEqual(Array.from({ length: size - 1 }, (_, i) => ['/' + i, i]));
+  }
+);
+
+it('charges no AbortController or render slot to a queued disconnect', async () => {
+  const { IncomingMessage, ServerResponse } = await import('node:http');
+  const { Socket } = await import('node:net');
+  const starts: string[] = [];
+  const bridge = createProductionRequestHandler(
+    async req => {
+      starts.push(new URL(req.url).pathname);
+      throw new Error('stop');
+    },
+    (_error, _req, res) => res.emit('close')
+  );
+  const jobs = Array.from({ length: 68 }, (_, i) => {
+    const req = new IncomingMessage(new Socket()) as express.Request;
+    req.method = 'GET';
+    req.url = '/' + i;
+    const res = new ServerResponse(req) as express.Response;
+    res.setHeader('X-Resolved-Mode', 'ssr');
+    const done = bridge(req, res, () => {});
+    if (i >= 16 && i < 64) res.emit('close');
+    return done;
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const afterFirstTurn = starts.slice();
+  await Promise.all(jobs);
+  expect(afterFirstTurn.slice(-4)).toEqual(['/64', '/65', '/66', '/67']);
+  expect(starts).toHaveLength(20);
+});

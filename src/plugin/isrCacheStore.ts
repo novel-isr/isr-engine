@@ -52,6 +52,9 @@ export interface IsrCacheStore {
   /** Explicit admission contract for distributed response caches. */
   readonly coherence?: {
     beginRender(): Promise<CacheRenderLease>;
+    claim?(key: string, ttlMs: number): Promise<CacheRenderLease | null>;
+    renew?(key: string, lease: CacheRenderLease, ttlMs: number): Promise<boolean>;
+    release?(key: string, lease: CacheRenderLease): Promise<void>;
     seed?(key: string, entry: IsrCachedEntry, lease: CacheRenderLease): Promise<boolean>;
     commit(key: string, entry: IsrCachedEntry, lease: CacheRenderLease): Promise<boolean>;
   };

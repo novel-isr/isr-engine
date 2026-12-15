@@ -1,4 +1,5 @@
 'use client';
+import { getI18n } from 'isr-engine/runtime';
 import { useEffect, useState } from 'react';
 
 export default function ProductionView({
@@ -14,6 +15,7 @@ export default function ProductionView({
   return (
     <main>
       <h1>{route}</h1>
+      <p data-greeting>{getI18n('greeting')}</p>
       <button disabled={!hydrated} onClick={() => setCount(value => value + 1)}>
         Count {count}
       </button>

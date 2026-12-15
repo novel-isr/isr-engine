@@ -86,3 +86,13 @@ it('generates a 128-bit hex nonce usable verbatim in both HTML and JavaScript st
   expect(res.locals.cspNonce).toMatch(/^[a-f0-9]{32}$/);
   expect(req.headers['x-csp-nonce']).toBe(res.locals.cspNonce);
 });
+
+it('rejects an incomplete replacement table instead of leaking the previous nonce', () => {
+  expect(() =>
+    instantiateCspNonceTemplate(
+      Buffer.from(source + source),
+      { nonce: source, offsets: [0] },
+      'b'.repeat(32)
+    )
+  ).toThrow();
+});

@@ -32,6 +32,7 @@
  */
 import { trimTrailingSlashes } from '../../utils/trimTrailingSlashes';
 import { contentPathname, RSC_URL_POSTFIX } from '../../utils/isrPath';
+import { snapshotFlightIntl } from './flight-intl';
 import { createCachedFetcher } from './createCachedFetcher';
 import { registerContentInvalidator } from './contentRevalidation';
 import { MetadataHttpError, requestMetadataJson, resolveMetadataUrl } from './metadataTransport';
@@ -127,6 +128,7 @@ export interface CreateAdminSeoLoaderOptions {
 
 export interface DefineAdminSiteHooksOptions {
   i18n?: {
+    compactFlight?: boolean;
     locales?: readonly string[];
     defaultLocale?: string;
     endpoint?: string;
@@ -152,6 +154,8 @@ export interface DefineAdminSiteHooksOptions {
 }
 
 export interface IntlConfig extends Partial<I18nConfig> {
+  /** Use compact Flight transport for large string dictionaries. */
+  compactFlight?: boolean;
   // ─── 翻译消息加载层（被 SEO/Header 等消费）─────────────────────
   /** 远程 endpoint；`{locale}` 占位符自动替换 */
   endpoint?: string;
@@ -266,9 +270,11 @@ interface SeoRouteRequest {
   params: Record<string, string>;
 }
 
-interface CompiledRoute extends CompiledSeoPattern {
-  resolver: (request: SeoRouteRequest) => Promise<PageSeoMeta | null> | PageSeoMeta | null;
-}
+type CompiledRoute = CompiledSeoPattern &
+  (
+    | { staticMeta: PageSeoMeta }
+    | { resolver: (request: SeoRouteRequest) => Promise<PageSeoMeta | null> | PageSeoMeta | null }
+  );
 
 function escapeSeoPatternLiteral(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -449,6 +455,7 @@ function createAdminSiteHooks(
         defaultLocale,
         prefixDefault: i18n.prefixDefault ?? runtimeI18n.prefixDefault,
         detect: i18n.detect,
+        compactFlight: i18n.compactFlight ?? runtimeI18n.compactFlight,
         load: createAdminIntlLoader({
           locales,
           endpoint: i18n.endpoint ?? runtimeI18n.endpoint,
@@ -607,7 +614,7 @@ function createSiteHooks(config: SiteHooksConfig, runtime: SiteRuntimeConfig): S
   // URL，curl /en-US 但 Accept-Language 是 zh 会被错误降级到 zh-CN，跟用户
   // 明确写在 URL 里的意图相反。
   // 业务侧可通过 intlCfg.detect 完全覆盖（任何 (req) => string 都行）。
-  const detectLocale =
+  const resolveLocale =
     intlCfg.detect ??
     ((req: Request): string => {
       // 1. URL 前缀
@@ -643,37 +650,54 @@ function createSiteHooks(config: SiteHooksConfig, runtime: SiteRuntimeConfig): S
       return negotiateLocale(req.headers.get('accept-language'), negotiationConfig);
     });
 
+  // No user hook can rewrite headers between these three built-in lookups.
+  // Never memoize a custom detector or share preference data across requests.
+  const locales = new WeakMap<Request, string>();
+  const detectLocale =
+    intlCfg.detect || config.beforeRequest
+      ? resolveLocale
+      : (req: Request) => {
+          const known = locales.get(req);
+          if (known !== undefined) return known;
+          const locale = resolveLocale(req);
+          locales.set(req, locale);
+          return locale;
+        };
+
+  const fetchIntl = async (locale: string, markDegraded?: () => void): Promise<IntlPayload> => {
+    if (intlCfg.load) {
+      const r = await intlCfg.load(locale, metadataContext(markDegraded));
+      return r ?? { locale, messages: {}, direction: rtlOf(locale) };
+    }
+    if (intlCfg.endpoint) {
+      const url = resolveAdminUrl(intlCfg.endpoint, { locale }, runtimeCtx);
+      const json = url ? await fetchMetadataJson(url, null) : null;
+      if (json !== null && intlCfg.transform) {
+        const transformed = await intlCfg.transform(json, locale);
+        if (transformed && isUsableDictionary(transformed.messages)) {
+          return {
+            ...transformed,
+            direction: transformed.direction ?? rtlOf(transformed.locale),
+          };
+        }
+      }
+      const messages = extractIntlMessagesOrNull(json, url ? markDegraded : undefined);
+      return {
+        locale,
+        messages: messages ?? {},
+        direction: rtlOf(locale),
+      };
+    }
+    return { locale, messages: {}, direction: rtlOf(locale) };
+  };
   const intlLoader = createCachedFetcher<string, IntlPayload>({
     key: locale => `intl:${locale}`,
     ttl: intlCfg.ttl ?? 60_000,
     swr: true,
     onDegraded: markUncacheable,
-    fetch: async (locale, markDegraded) => {
-      if (intlCfg.load) {
-        const r = await intlCfg.load(locale, metadataContext(markDegraded));
-        return r ?? { locale, messages: {}, direction: rtlOf(locale) };
-      }
-      if (intlCfg.endpoint) {
-        const url = resolveAdminUrl(intlCfg.endpoint, { locale }, runtimeCtx);
-        const json = url ? await fetchMetadataJson(url, null) : null;
-        if (json !== null && intlCfg.transform) {
-          const transformed = await intlCfg.transform(json, locale);
-          if (transformed && isUsableDictionary(transformed.messages)) {
-            return {
-              ...transformed,
-              direction: transformed.direction ?? rtlOf(transformed.locale),
-            };
-          }
-        }
-        const messages = extractIntlMessagesOrNull(json, url ? markDegraded : undefined);
-        return {
-          locale,
-          messages: messages ?? {},
-          direction: rtlOf(locale),
-        };
-      }
-      return { locale, messages: {}, direction: rtlOf(locale) };
-    },
+    fetch: intlCfg.compactFlight
+      ? async (locale, degraded) => snapshotFlightIntl(await fetchIntl(locale, degraded))
+      : fetchIntl,
     fallback: locale => ({ locale, messages: {}, direction: rtlOf(locale) }),
   });
 
@@ -736,7 +760,7 @@ function createSiteHooks(config: SiteHooksConfig, runtime: SiteRuntimeConfig): S
         staticMeta.canonical ??
         (site && pattern && pattern !== '/*' ? `${site}${pattern}` : staticMeta.canonical),
     };
-    seoRoutes.push({ re, paramNames, resolver: () => withDefaults });
+    seoRoutes.push({ re, paramNames, staticMeta: withDefaults });
   }
 
   // ─── onError ─────
@@ -758,11 +782,18 @@ function createSiteHooks(config: SiteHooksConfig, runtime: SiteRuntimeConfig): S
       const userExt = config.beforeRequest ? await config.beforeRequest(req) : {};
       return { locale, ...userExt };
     },
-    async loadIntl(req) {
-      return intlLoader(detectLocale(req));
+    loadIntl(req) {
+      // Preserve the async hook contract even when negotiation rejects the
+      // header synchronously. Return the loader's promise on the common path.
+      try {
+        return intlLoader(detectLocale(req));
+      } catch (error) {
+        return Promise.reject(error);
+      }
     },
     loadLanguageCatalog: createLanguageCatalog(runtime, runtimeLocale?.locales ?? supportedLocales),
     async loadSeoMeta(req) {
+      if (!seoRoutes.length) return null;
       const url = new URL(req.url);
       const locale = detectLocale(req);
       // 客户端 RSC 导航 fetch 的 URL 带 _.rsc 后缀（详见 defaults/runtime/request.tsx）。
@@ -778,7 +809,12 @@ function createSiteHooks(config: SiteHooksConfig, runtime: SiteRuntimeConfig): S
         : url.pathname;
       const cleanPath = seoPath(pathForRouting);
 
-      for (const { re, paramNames, resolver } of seoRoutes) {
+      for (const route of seoRoutes) {
+        if ('staticMeta' in route) {
+          if (route.re.test(cleanPath)) return route.staticMeta;
+          continue;
+        }
+        const { re, paramNames, resolver } = route;
         const m = cleanPath.match(re);
         if (m) {
           const params: Record<string, string> = {

@@ -89,3 +89,63 @@ describe('coherent cache graceful shutdown', () => {
     expect(f.closed).toBe(true);
   });
 });
+
+it('shares same-turn reads only until dispatch and never joins an older remote read', async () => {
+  const { backend, lease } = fixture();
+  const delayed = deferred<void>();
+  const started = deferred<void>();
+  let reads = 0;
+  backend.read = async () => {
+    const n = ++reads;
+    if (n === 1) {
+      started.resolve();
+      await delayed.promise;
+    }
+    return {
+      lease,
+      version: String(n),
+      value: { ...response(), body: Buffer.from('page' + n).toString('base64') },
+    };
+  };
+  const store = createCoherentCacheStore({ backend });
+  const first = Promise.all(Array.from({ length: 25 }, () => store.getAsync!('key')));
+  await started.promise;
+  const fresh = await store.getAsync!('key');
+  delayed.resolve();
+  const initial = await first;
+  expect(reads).toBe(2);
+  expect(fresh?.body.toString()).toBe('page2');
+  expect(new Set(initial).size).toBe(1);
+  expect(initial[0]?.body.toString()).toBe('page1');
+  await store.destroy();
+});
+it('does not spend local cache capacity on a duplicate base64 body', async () => {
+  const { backend, lease } = fixture();
+  backend.read = async key => ({
+    lease,
+    version: key,
+    value: { ...response(), body: Buffer.alloc(4096).toString('base64') },
+  });
+  const store = createCoherentCacheStore({ backend, maxBytes: 12000 });
+  await store.getAsync!('a');
+  await store.getAsync!('b');
+  expect(store.size).toBe(2);
+  await store.destroy();
+});
+
+it('groups cold reads on separate microtasks of the same I/O turn before dispatch', async () => {
+  const { backend, lease } = fixture();
+  let reads = 0;
+  backend.claim = async () => lease;
+  backend.release = async () => {};
+  backend.read = async () => {
+    reads++;
+    return { lease };
+  };
+  const store = createCoherentCacheStore({ backend });
+  const first = store.getAsync!('key');
+  await Promise.resolve();
+  await Promise.all([first, store.getAsync!('key')]);
+  expect(reads).toBe(1);
+  await store.destroy();
+});

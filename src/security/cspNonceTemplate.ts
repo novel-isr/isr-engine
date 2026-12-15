@@ -34,12 +34,11 @@ export function compileCspNonceTemplate(
   return offsets.length ? { nonce, offsets } : undefined;
 }
 
-/** Instantiate without parsing HTML or modifying the shared cached response buffer. */
-export function instantiateCspNonceTemplate(
+export function validateCspNonceTemplate(
   body: Buffer,
   template: CspNonceTemplate,
   nonce: string
-): Buffer {
+): void {
   if (
     !template ||
     typeof template !== 'object' ||
@@ -53,21 +52,40 @@ export function instantiateCspNonceTemplate(
   if (typeof nonce !== 'string' || !NONCE_VALUE.test(nonce))
     throw new Error('Invalid replacement CSP nonce');
   const source = Buffer.from(template.nonce, 'ascii');
-  const replacement = Buffer.from(nonce, 'ascii');
-  const fragments: Buffer[] = [];
   let cursor = 0;
+  // Validate the entire table before allocating, including offsets from a remote store.
   for (const offset of template.offsets) {
     if (
       !Number.isSafeInteger(offset) ||
       offset < cursor ||
-      offset + source.length > body.length ||
-      !body.subarray(offset, offset + source.length).equals(source)
+      body.indexOf(source, cursor) !== offset
     ) {
       throw new Error('Cached CSP nonce template does not match response bytes');
     }
-    fragments.push(body.subarray(cursor, offset), replacement);
     cursor = offset + source.length;
   }
-  fragments.push(body.subarray(cursor));
-  return Buffer.concat(fragments);
+  if (body.indexOf(source, cursor) !== -1) {
+    throw new Error('Cached CSP nonce template is incomplete');
+  }
+}
+
+/** Instantiate without parsing HTML or modifying the shared cached response buffer. */
+export function instantiateCspNonceTemplate(
+  body: Buffer,
+  template: CspNonceTemplate,
+  nonce: string
+): Buffer {
+  validateCspNonceTemplate(body, template, nonce);
+  const width = template.nonce.length;
+  const delta = nonce.length - width;
+  const result = Buffer.allocUnsafe(body.length + delta * template.offsets.length);
+  let cursor = 0;
+  let written = 0;
+  for (const offset of template.offsets) {
+    written += body.copy(result, written, cursor, offset);
+    written += result.write(nonce, written, 'ascii');
+    cursor = offset + width;
+  }
+  body.copy(result, written, cursor);
+  return result;
 }

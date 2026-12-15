@@ -1,64 +1,117 @@
-/**
- * Head extras 注入 —— SSR HTML stream transformer，在 `<head>` 末尾（即 `</head>` 之前）
- * 把业务侧返回的 raw HTML 插进去。
- *
- * 用途：让业务侧塞 inline blocking script（theme init / GA snippet / A/B flag /
- * CSP nonce 等）到 head，**完全脱离 React 树** —— inline script 不进 client RSC payload，
- * 永远不会触发 React 19 + plugin-rsc 的 "head children mismatch" hydration 错误。
- *
- * 跟 SEO `injectSeoMeta` 同款 stream transformer 模式，区别只在插入位置：
- *   - SEO meta 抢首位（浏览器对 `<title>` 单值标签只取第一个） → 插 `<head>` 开标签之后
- *   - head extras 是业务自己的脚本，让它最后执行 → 插 `</head>` 之前
- *
- * stream 处理细节跟 SEO 对齐：TextDecoder 流式解码、256 字节滑动窗口防 chunk 切断、
- * 注入一次后直接透传后续 chunk，性能可接受。
- */
+// Inspect tag boundaries as single-byte text so match indices are byte offsets.
+// The original UTF-8 bytes, including partial code points, never get re-encoded.
+const scan = new TextDecoder('latin1');
+const encode = new TextEncoder();
+const opening = /<head\b[^>]*>/i;
+const closing = /<\/head\s*>/i;
 
-const HEAD_CLOSE_RE = /<\/head\s*>/i;
+// A rendered fragment has no document head. Don't scan templates or inline
+// scripts inside it, or keep copying a 256-byte overlap until the stream ends.
+const bodyRoot =
+  /^\s*(?:<!doctype\s+html\s*>\s*)?(?:<html\b[^>]*>\s*)?<(?:body|main|div|section|article)(?=[\s>])/i;
 
 export function injectHeadExtras(
   source: ReadableStream<Uint8Array>,
-  html: string
+  html?: string,
+  seo?: string
 ): ReadableStream<Uint8Array> {
-  if (!html) return source;
-
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  const injection = '\n    ' + html + '\n  ';
-
-  let buffer = '';
-  let injected = false;
-  // 防 `</head>` 被切成两段 —— 保留 256 字节滑动窗口
-  const SAFE_KEEP = 256;
-
-  const transform = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      if (injected) {
-        controller.enqueue(chunk);
-        return;
-      }
-      buffer += decoder.decode(chunk, { stream: true });
-      const m = HEAD_CLOSE_RE.exec(buffer);
-      if (m) {
-        const cutAt = m.index;
-        const before = buffer.slice(0, cutAt);
-        const after = buffer.slice(cutAt);
-        controller.enqueue(encoder.encode(before + injection + after));
-        buffer = '';
-        injected = true;
-        return;
-      }
-      if (buffer.length > SAFE_KEEP) {
-        const emit = buffer.slice(0, buffer.length - SAFE_KEEP);
-        buffer = buffer.slice(buffer.length - SAFE_KEEP);
-        controller.enqueue(encoder.encode(emit));
-      }
+  if (!html && !seo) return source;
+  // Encode only if the corresponding tag is found.
+  let prefix = seo;
+  let suffix = html;
+  let tail: Uint8Array | undefined;
+  const reader = source.getReader();
+  let cancelled = false;
+  let atStart = true;
+  // Don't pipe through an extra writable queue. The HTTP reader determines
+  // when to parse the next frame, including after both tags have been found.
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          while (!cancelled) {
+            const frame = await reader.read();
+            if (cancelled) return;
+            if (frame.done) {
+              reader.releaseLock();
+              if (tail) controller.enqueue(tail);
+              controller.close();
+              return;
+            }
+            let chunk = frame.value;
+            if (!prefix && !suffix) {
+              controller.enqueue(chunk);
+              return;
+            }
+            if (tail) {
+              const joined = new Uint8Array(tail.length + chunk.length);
+              joined.set(tail);
+              joined.set(chunk, tail.length);
+              chunk = joined;
+              tail = undefined;
+            }
+            const text = scan.decode(chunk);
+            if (atStart && bodyRoot.test(text)) {
+              prefix = suffix = undefined;
+              controller.enqueue(chunk);
+              return;
+            }
+            const start = prefix && opening.exec(text);
+            const end = suffix && closing.exec(text);
+            const left = start ? start.index + start[0].length : -1;
+            const right = end ? end.index : -1;
+            if (right >= 0 && left > right) prefix = undefined;
+            // Keep only a bounded overlap until the next tag. Insert both fragments
+            // in a single frame to avoid additional writes by the HTTP bridge.
+            const consumed = Math.max(0, left, right);
+            const waiting = (prefix && !start && !end) || (suffix && !end);
+            const limit = waiting ? Math.max(consumed, chunk.length - 256) : chunk.length;
+            if (limit < chunk.length) tail = new Uint8Array(chunk.subarray(limit));
+            if (!limit) continue;
+            atStart = false;
+            const before = prefix && start ? encode.encode('\n    ' + prefix + '\n') : undefined;
+            const after = suffix && end ? encode.encode('\n    ' + suffix + '\n  ') : undefined;
+            if (!before && !after) {
+              controller.enqueue(chunk.subarray(0, limit));
+              return;
+            }
+            const out = new Uint8Array(limit + (before?.length ?? 0) + (after?.length ?? 0));
+            let cursor = 0;
+            let added = 0;
+            if (before) {
+              out.set(chunk.subarray(0, left));
+              out.set(before, left);
+              cursor = left;
+              added = before.length;
+              prefix = undefined;
+            }
+            if (after) {
+              out.set(chunk.subarray(cursor, right), cursor + added);
+              out.set(after, right + added);
+              cursor = right;
+              added += after.length;
+              suffix = undefined;
+              prefix = undefined;
+            }
+            out.set(chunk.subarray(cursor, limit), cursor + added);
+            controller.enqueue(out);
+            return;
+          }
+        } catch (error) {
+          if (!cancelled) {
+            void reader.cancel(error).catch(() => undefined);
+            reader.releaseLock();
+            throw error;
+          }
+        }
+      },
+      cancel(reason) {
+        cancelled = true;
+        const done = reader.cancel(reason);
+        reader.releaseLock();
+        return done;
+      },
     },
-    flush(controller) {
-      const tail = buffer + decoder.decode();
-      if (tail) controller.enqueue(encoder.encode(tail));
-    },
-  });
-
-  return source.pipeThrough(transform);
+    { highWaterMark: 0 }
+  );
 }

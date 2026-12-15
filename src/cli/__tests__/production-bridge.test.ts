@@ -1,4 +1,4 @@
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import express from 'express';
 import { Writable } from 'node:stream';
 import type { Response } from 'express';
@@ -251,4 +251,95 @@ it('normalizes raw dot segments and encoded backslashes before deciding whether 
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+it('skips filesystem lookups for application routes while serving indexed public files', async () => {
+  const { createStaticAssetMiddleware } = await import('../start');
+  const { generateStaticCspManifest, loadStaticCspManifest } =
+    await import('../../security/staticCspManifest');
+  const fs = await import('node:fs/promises');
+  const dir = await fs.mkdtemp('/tmp/isr-indexed-assets-');
+  try {
+    const root = dir + '/client';
+    await fs.mkdir(dir + '/rsc');
+    await fs.writeFile(dir + '/rsc/index.js', 'export default {}');
+    await fs.mkdir(root + '/docs', { recursive: true });
+    await fs.writeFile(root + '/docs/指南', 'guide');
+    await generateStaticCspManifest(dir);
+    const index = await loadStaticCspManifest(dir);
+    // A late file under an application path must not shadow the immutable deployment's route.
+    await fs.writeFile(root + '/home_.rsc', 'late file');
+    await fs.writeFile(root + '/new.js', 'new asset');
+    const app = express();
+    app.use(createStaticAssetMiddleware(root, index.assetPaths));
+    app.use((_req, res) => res.end('renderer'));
+    await serve(app, async url => {
+      expect(await (await fetch(url + '/docs/指南?v=1')).text()).toBe('guide');
+      expect(await (await fetch(url + '/home_.rsc')).text()).toBe('renderer');
+      expect(await (await fetch(url + '/new.js')).text()).toBe('new asset');
+    });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+it('does not read ahead or copy Flight frames when a slow sink applies backpressure', async () => {
+  let reads = 0;
+  const frame = new Uint8Array([7, 12, 99]);
+  const source = new ReadableStream<Uint8Array>(
+    {
+      pull(c) {
+        reads++;
+        if (reads === 1) c.enqueue(frame);
+        else c.close();
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  const { EventEmitter } = await import('node:events');
+  const sink = Object.assign(new EventEmitter(), {
+    status() {},
+    setHeader() {},
+    end() {},
+    write(bytes: Uint8Array) {
+      received = bytes;
+      return false;
+    },
+  });
+  let received: Uint8Array | undefined;
+  const done = pipeWebResponse(new Response(source), sink as unknown as Response);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const beforeDrain = reads;
+  sink.emit('drain');
+  await done;
+  expect(beforeDrain).toBe(1);
+  expect(received).toBe(frame);
+  expect(source.locked).toBe(false);
+  expect(sink.listenerCount('drain')).toBe(0);
+});
+
+it('cancels a blocked Flight response on disconnect without waiting for drain', async () => {
+  const cancel = vi.fn();
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(Uint8Array.of(1));
+    },
+    cancel,
+  });
+  const { EventEmitter } = await import('node:events');
+  const sink = Object.assign(new EventEmitter(), {
+    status() {},
+    setHeader() {},
+    write: () => false,
+    end: vi.fn(),
+  });
+  const pending = pipeWebResponse(new Response(source), sink as unknown as Response);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(sink.listenerCount('drain')).toBe(1);
+  sink.emit('close');
+  await pending;
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(sink.end).not.toHaveBeenCalled();
+  expect(source.locked).toBe(false);
+  expect(sink.listenerCount('drain')).toBe(0);
 });

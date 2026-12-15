@@ -60,20 +60,17 @@ import {
 import { installLocaleLinks } from './locale-links.client';
 import { installDevRenderInspector } from './dev-render-inspector';
 import { setClientI18n } from '../../runtime/i18n-store';
-import {
-  applySeoToDocument,
-  clearInjectedSeo,
-  type IntlPayload,
-  type PageSeoMeta,
-} from './seo-runtime';
+import { applySeoToDocument, clearInjectedSeo, type PageSeoMeta } from './seo-runtime';
 import {
   installBrowserObservability,
   type BrowserObservabilityHandle,
   type BrowserObservabilityOptions,
 } from './browserObservability';
+import { decodeFlightIntl, type FlightIntl } from './flight-intl';
+
 interface DefaultRscPayload {
   root: React.ReactNode;
-  intl?: IntlPayload | null;
+  intl?: FlightIntl | null;
   /** 与 server entry 对齐 —— 客户端 RSC 导航时把 meta 同步到 document.head */
   seoMeta?: PageSeoMeta | null;
   /** canonical / og:image 转绝对 URL 用 */
@@ -310,10 +307,7 @@ async function main(hooks: ClientEntryHooks): Promise<void> {
     registerDevStyleRegistry(registry);
   }
 
-  const observability =
-    hooks.telemetry && hooks.telemetry !== false
-      ? await installBrowserObservability(hooks.telemetry)
-      : null;
+  const observability = hooks.telemetry ? await installBrowserObservability(hooks.telemetry) : null;
   const hookContext = createHookContext(observability);
 
   if (hooks.beforeStart) await hooks.beforeStart(hookContext);
@@ -390,7 +384,7 @@ async function main(hooks: ClientEntryHooks): Promise<void> {
           ({ payload, response, requestedUrl, styleIds }, generation) => {
             signal.throwIfAborted();
             syncBrowserUrlToFinalRedirect(response, requestedUrl);
-            setClientI18n(payload.intl);
+            setClientI18n(decodeFlightIntl(payload.intl));
             setPayload(createPayloadState(payload, generation, styleIds, finishNavigation));
           },
           async (result, generation) => {
@@ -448,7 +442,7 @@ async function main(hooks: ClientEntryHooks): Promise<void> {
           return fetchRscResponse(renderRequest, temporaryReferences);
         },
         ({ payload, styleIds }, generation) => {
-          setClientI18n(payload.intl);
+          setClientI18n(decodeFlightIntl(payload.intl));
           setPayload(createPayloadState(payload, generation, styleIds));
           return payload;
         },
@@ -498,7 +492,7 @@ async function main(hooks: ClientEntryHooks): Promise<void> {
 
   let setPayload: (v: DefaultRscPayloadState) => void = () => {};
   const initialPayload = await createFromReadableStream<DefaultRscPayload>(rscStream);
-  setClientI18n(initialPayload.intl);
+  setClientI18n(decodeFlightIntl(initialPayload.intl));
   const initialStyleIds = import.meta.env.DEV ? await preparePayloadDevStyles(0) : [];
   const initialPayloadState = createPayloadState(
     initialPayload,
@@ -542,7 +536,7 @@ async function main(hooks: ClientEntryHooks): Promise<void> {
           // Keep every browser mutation behind the generation freshness check.
           signal.throwIfAborted();
           syncBrowserUrlToFinalRedirect(response, requestedUrl);
-          setClientI18n(payload.intl);
+          setClientI18n(decodeFlightIntl(payload.intl));
           setPayload(createPayloadState(payload, generation, styleIds, finishNavigation));
         },
         async (result, generation) => {
@@ -569,7 +563,7 @@ async function main(hooks: ClientEntryHooks): Promise<void> {
         return fetchRscResponse(renderRequest, temporaryReferences);
       },
       ({ payload, styleIds }, generation) => {
-        setClientI18n(payload.intl);
+        setClientI18n(decodeFlightIntl(payload.intl));
         setPayload(createPayloadState(payload, generation, styleIds));
         return payload;
       },

@@ -172,6 +172,11 @@ function getRouteRegistry(): Map<ResolveRoute, CompiledManifest> {
   return (globalThis.__ISR_ENGINE_COMPILED_ROUTE_MANIFESTS__ ??= new Map());
 }
 
+// Read on every request: lazy imports can register routes after startup.
+export function hasPageRoutes(): boolean {
+  return getRouteRegistry().size !== 0;
+}
+
 export function defineRoutes(config: RouteManifest): DefinedRoutes {
   const manifest: CompiledManifest = {
     routes: config.routes.map(route => ({

@@ -201,18 +201,18 @@ describe('development style registry', () => {
 
     registry.publish('/src/A.scss', '.a{display:block}');
     const mutations: string[] = [];
-    const observer = new window.MutationObserver(records => {
+    const observer = new document.defaultView!.MutationObserver(records => {
       for (const record of records) {
         for (const node of record.addedNodes) {
-          if (node instanceof window.HTMLStyleElement) {
+          if (node instanceof document.defaultView!.HTMLStyleElement) {
             mutations.push(`insert-style:${node.dataset.isrEngineDevStyle}`);
           }
         }
         for (const node of record.removedNodes) {
-          if (node instanceof window.HTMLLinkElement) {
+          if (node instanceof document.defaultView!.HTMLLinkElement) {
             mutations.push(`remove-link:${node.getAttribute('href')}`);
           }
-          if (node instanceof window.HTMLStyleElement) {
+          if (node instanceof document.defaultView!.HTMLStyleElement) {
             mutations.push(`remove-style:${node.dataset.isrEngineDevStyle}`);
           }
         }
@@ -638,10 +638,11 @@ describe('development style registry', () => {
   it('installs managed CSS before releasing the promoted committed owner', async () => {
     const { document, promoted, registry, window } = createPromotedTransportFixture();
     const mutations: string[] = [];
-    const observer = new window.MutationObserver(records => {
+    const observer = new document.defaultView!.MutationObserver(records => {
       for (const record of records) {
         for (const node of record.addedNodes) {
-          if (node instanceof window.HTMLStyleElement) mutations.push('insert-managed');
+          if (node instanceof document.defaultView!.HTMLStyleElement)
+            mutations.push('insert-managed');
         }
         for (const node of record.removedNodes) {
           if (node === promoted) mutations.push('remove-promoted');
@@ -854,15 +855,15 @@ describe('development style registry', () => {
     expect(bNode.textContent).toContain('blue');
 
     const mutations: string[] = [];
-    const observer = new window.MutationObserver(records => {
+    const observer = new document.defaultView!.MutationObserver(records => {
       for (const record of records) {
         for (const node of record.addedNodes) {
-          if (node instanceof window.HTMLStyleElement) {
+          if (node instanceof document.defaultView!.HTMLStyleElement) {
             mutations.push(`insert:${node.dataset.isrEngineDevStyle}`);
           }
         }
         for (const node of record.removedNodes) {
-          if (node instanceof window.HTMLStyleElement) {
+          if (node instanceof document.defaultView!.HTMLStyleElement) {
             mutations.push(`remove:${node.dataset.isrEngineDevStyle}`);
           }
         }
@@ -905,7 +906,7 @@ describe('development style registry', () => {
     registry.reconcileDocumentStyles(1, ['/src/B.scss']);
     expect(committed).toEqual([]);
 
-    preload!.dispatchEvent(new window.Event('load'));
+    preload!.dispatchEvent(new document.defaultView!.Event('load'));
     await preparation;
     const owner = appendRscLink(document, '/src/B.scss?direct', 1);
     owner.dataset.precedence = 'vite-rsc/importer-resources';
@@ -935,7 +936,7 @@ describe('development style registry', () => {
     const preloadB = document.querySelector<HTMLLinkElement>(
       'link[rel="preload"][href*="/src/B.scss"]'
     )!;
-    preloadB.dispatchEvent(new window.Event('load'));
+    preloadB.dispatchEvent(new document.defaultView!.Event('load'));
     await preparationB;
     const transportB = appendRscLink(document, '/src/B.scss?direct', 1);
     transportB.dataset.precedence = 'vite-rsc/importer-resources';
@@ -1116,7 +1117,9 @@ describe('development style registry', () => {
 
     await assertTouchReclaimsWithoutActivation(() => registry.beginRscUpdate(1));
     await assertTouchReclaimsWithoutActivation(() => registry.declareRscStyles(1, ['/src/B.scss']));
-    await assertTouchReclaimsWithoutActivation(() => registry.prepareRscStyles(1, ['/src/B.scss']));
+    await assertTouchReclaimsWithoutActivation(async () => {
+      await registry.prepareRscStyles(1, ['/src/B.scss']);
+    });
     await assertTouchReclaimsWithoutActivation(() =>
       registry.reconcileDocumentStyles(1, ['/src/B.scss'])
     );
@@ -1149,7 +1152,7 @@ describe('development style registry', () => {
     const preload = document.querySelector<HTMLLinkElement>(
       'link[rel="preload"][as="style"][href*="/src/A.scss"]'
     )!;
-    preload.dispatchEvent(new window.Event('load'));
+    preload.dispatchEvent(new document.defaultView!.Event('load'));
     await preparation;
 
     registry.reconcileDocumentStyles(1, ['/src/A.scss']);
@@ -1209,18 +1212,18 @@ describe('development style registry', () => {
     expect(futureA.media).toBe('not all');
 
     const mutations: string[] = [];
-    const observer = new window.MutationObserver(records => {
+    const observer = new document.defaultView!.MutationObserver(records => {
       for (const mutation of records) {
         if (mutation.type === 'attributes' && mutation.target === futureA) {
           mutations.push(`activate:${futureA.media}`);
         }
         for (const node of mutation.addedNodes) {
-          if (node instanceof window.HTMLStyleElement) {
+          if (node instanceof document.defaultView!.HTMLStyleElement) {
             mutations.push(`insert:${node.dataset.isrEngineDevStyle}`);
           }
         }
         for (const node of mutation.removedNodes) {
-          if (node instanceof window.HTMLStyleElement) {
+          if (node instanceof document.defaultView!.HTMLStyleElement) {
             mutations.push(`remove:${node.dataset.isrEngineDevStyle}`);
           }
         }

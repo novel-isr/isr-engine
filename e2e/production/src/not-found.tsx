@@ -6,5 +6,5 @@ export function seo() {
 }
 
 export default function NotFound() {
-  return <ProductionView route={getI18n('notFoundTitle')} />;
+  return <ProductionView route={getI18n('notFoundTitle')} destination='/' />;
 }

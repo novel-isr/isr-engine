@@ -24,7 +24,7 @@ describe('installBrowserObservability', () => {
     vi.useFakeTimers();
     installBrowserGlobals();
     Object.assign(window, { innerWidth: 390, innerHeight: 844 });
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
     const handle = await installBrowserObservability({
       app: 'test-blog',
@@ -55,7 +55,7 @@ describe('installBrowserObservability', () => {
         return bytes;
       },
     });
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
     const handle = await installBrowserObservability({
       app: 'secure-ids',
@@ -100,7 +100,7 @@ describe('installBrowserObservability', () => {
     async crypto => {
       installBrowserGlobals();
       vi.stubGlobal('crypto', crypto);
-      const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
       vi.stubGlobal('fetch', fetchMock);
       const handle = await installBrowserObservability({
         app: 'no-crypto',
@@ -151,7 +151,7 @@ describe('installBrowserObservability', () => {
           },
         ],
       });
-      const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
       vi.stubGlobal('fetch', fetchMock);
       const handle = await installBrowserObservability({
         app: 'test-blog',
@@ -191,7 +191,7 @@ describe('installBrowserObservability', () => {
 
   it('records the exact rejection value type without inventing a stack or losing an empty reason', async () => {
     const listeners = installBrowserGlobals();
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
     const handle = await installBrowserObservability({
       app: 'test-blog',
@@ -254,7 +254,7 @@ describe('installBrowserObservability', () => {
           throw new Error('storage write denied');
         };
       }
-      const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
       vi.stubGlobal('fetch', fetchMock);
       const handle = await installBrowserObservability({
         app: 'no-storage',
@@ -278,7 +278,7 @@ describe('installBrowserObservability', () => {
       return bytes;
     });
     vi.stubGlobal('crypto', { getRandomValues });
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
     const handle = await installBrowserObservability({
       app: 'late-crypto-failure',
@@ -309,7 +309,7 @@ describe('installBrowserObservability', () => {
         throw new Error('transient crypto failure');
       });
     vi.stubGlobal('crypto', { getRandomValues });
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
     const handle = await installBrowserObservability({
       app: 'independent-queues',
@@ -327,7 +327,7 @@ describe('installBrowserObservability', () => {
   });
 
   it('uploads page views and Server Action errors through configured endpoints', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = await installBrowserObservability({
@@ -387,7 +387,7 @@ describe('installBrowserObservability', () => {
   });
 
   it('exposes a first-party telemetry API for business events, errors, and custom measures', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = await installBrowserObservability({
@@ -471,7 +471,7 @@ describe('installBrowserObservability', () => {
 
   it('buffers facade calls made before client telemetry is installed', async () => {
     installBrowserGlobals();
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     setTelemetryUser({ id: 'early-user' });
@@ -503,7 +503,7 @@ describe('installBrowserObservability', () => {
   });
 
   it('is a no-op when endpoints are not configured', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = await installBrowserObservability({
@@ -518,7 +518,7 @@ describe('installBrowserObservability', () => {
   });
 
   it('strips query strings by default before reporting navigation paths', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = await installBrowserObservability({
@@ -544,7 +544,7 @@ describe('installBrowserObservability', () => {
   });
 
   it('can include query strings when explicitly enabled', async () => {
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = await installBrowserObservability({
@@ -572,7 +572,7 @@ describe('installBrowserObservability', () => {
   it('reports final Web Vitals facts including INP through the engine endpoint bridge', async () => {
     const listeners = installBrowserGlobals();
     const observers = installPerformanceObserverGlobals();
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
 
     const handle = await installBrowserObservability({
@@ -651,7 +651,7 @@ describe('installBrowserObservability', () => {
               style('non-blocking', 1900, 'non-blocking'),
             ],
     });
-    const fetchMock = vi.fn(async () => new Response('{}', { status: 202 }));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}', { status: 202 }));
     vi.stubGlobal('fetch', fetchMock);
     const handle = await installBrowserObservability({
       app: 'test-blog',

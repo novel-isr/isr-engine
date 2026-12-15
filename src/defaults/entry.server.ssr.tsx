@@ -15,8 +15,9 @@ import { createFromReadableStream } from '@vitejs/plugin-rsc/ssr';
 import * as React from 'react';
 import type { ReactFormState } from 'react-dom/client';
 import { renderToReadableStream } from 'react-dom/server.edge';
+import { inlineReadyFlight } from './runtime/inline-flight';
 import { injectRSCPayload } from 'rsc-html-stream/server';
-import type { IntlPayload } from './runtime/seo-runtime';
+import { decodeFlightIntl, type FlightIntl } from './runtime/flight-intl';
 import { setClientI18n } from '../runtime/i18n-store';
 import { HydrationShell } from './runtime/hydration-shell';
 import { createRenderErrorHandler, isRenderCancellation } from './runtime/renderCancellation';
@@ -48,7 +49,7 @@ function collectAllCss(): string[] {
 
 interface DefaultRscPayload {
   root: React.ReactNode;
-  intl?: IntlPayload | null;
+  intl?: FlightIntl | null;
   formState?: ReactFormState;
   returnValue?: { ok: boolean; data: unknown };
 }
@@ -155,33 +156,42 @@ export interface RenderHtmlResult {
   csrShellFallback?: boolean;
 }
 
+let productionBootstrap: string | undefined;
 export async function renderHTML(
   rscStream: ReadableStream<Uint8Array>,
   options: RenderHtmlOptions = {}
 ): Promise<RenderHtmlResult> {
   const { signal } = options;
   signal?.throwIfAborted();
-  const [rscStream1, rscStream2] = rscStream.tee();
+  const [rscStream1, rscStream2] =
+    options.debugNojs || options.forceCsrShell
+      ? ([rscStream, undefined] as const)
+      : rscStream.tee();
 
   let payload: Promise<DefaultRscPayload> | undefined;
 
   function SsrRoot() {
     payload ??= createFromReadableStream<DefaultRscPayload>(rscStream1);
     const data = React.use(payload);
-    setClientI18n(data.intl);
+    setClientI18n(decodeFlightIntl(data.intl));
     return data.root;
   }
 
-  const bootstrapScriptContent = await import.meta.viteRsc.loadBootstrapScriptContent('index');
+  const bootstrapScriptContent = options.debugNojs
+    ? undefined
+    : (productionBootstrap ?? (await import.meta.viteRsc.loadBootstrapScriptContent('index')));
+  if (import.meta.env.PROD && bootstrapScriptContent !== undefined)
+    productionBootstrap = bootstrapScriptContent;
 
   let htmlStream: ReadableStream<Uint8Array>;
   let status: number | undefined;
   let csrShellFallback = false;
+  let ready = false;
   const onError = createRenderErrorHandler(signal);
 
   try {
     if (options.forceCsrShell) throw new Error('forceCsrShell debug flag');
-    htmlStream = await renderToReadableStream(
+    const rendered = await renderToReadableStream(
       <HydrationShell>
         <SsrRoot />
       </HydrationShell>,
@@ -193,6 +203,17 @@ export async function renderHTML(
         onError,
       }
     );
+    htmlStream = rendered;
+    if (rscStream2) {
+      // Observe an already-settled render without waiting for slow Suspense boundaries.
+      void rendered.allReady.then(
+        () => {
+          ready = true;
+        },
+        () => undefined
+      );
+      await Promise.resolve();
+    }
   } catch (err) {
     if (isRenderCancellation(signal, err)) throw err;
     // FallbackChain 末端 csr-shell：SSR 渲染抛异常 → 不出 5xx 白屏，
@@ -256,12 +277,17 @@ export async function renderHTML(
   }
 
   let responseStream: ReadableStream<Uint8Array> = htmlStream;
-  if (!options.debugNojs && !csrShellFallback) {
+  if (rscStream2 && !csrShellFallback) {
     // 正常路径才内联 Flight payload（csr-shell 路径下 Flight 已损坏，注入会让客户端反序列化崩）
-    responseStream = responseStream.pipeThrough(
-      injectRSCPayload(rscStream2, { nonce: options.nonce })
-    );
+    responseStream = ready
+      ? inlineReadyFlight(htmlStream, rscStream2, options.nonce)
+      : responseStream.pipeThrough(injectRSCPayload(rscStream2, { nonce: options.nonce }));
   }
 
+  if (csrShellFallback) {
+    // A tee branch that is never read would otherwise buffer the rest of Flight.
+    if (rscStream2) void rscStream2.cancel().catch(() => undefined);
+    if (!rscStream1.locked) void rscStream1.cancel().catch(() => undefined);
+  }
   return { stream: responseStream, status, csrShellFallback };
 }

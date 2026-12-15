@@ -32,10 +32,15 @@ export default {
       defaultLocale: 'en',
       prefixDefault: rememberLocale,
       rememberLocale,
+      compactFlight: true,
       endpoint: undefined,
       fallbackLocal: {
-        en: { notFoundTitle: 'Page not found' },
-        'zh-CN': { notFoundTitle: '页面未找到' },
+        en: { notFoundTitle: 'Page not found', greeting: 'Welcome' },
+        'zh-CN': {
+          notFoundTitle: '页面未找到',
+          greeting: '你好 🌏',
+          dictionary: '$1 </script> 示例'.repeat(200),
+        },
       },
       ttl: 60_000,
       timeoutMs: 1000,
@@ -52,7 +57,7 @@ export default {
       errors: { endpoint: '/api/observability/errors', sampleRate: 1, captureResourceErrors: true },
       webVitals: false,
       exporters: [],
-      integrations: {},
+      integrations: { sentry: undefined },
     },
   },
   ssg: {

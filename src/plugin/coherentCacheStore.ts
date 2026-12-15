@@ -8,8 +8,8 @@ import type { IsrCachedEntry, IsrCacheStore } from './isrCacheStore';
 
 type SerializedEntry = Omit<IsrCachedEntry, 'body'> & { body: string };
 interface LocalSnapshot extends ResponseCacheSnapshot {
-  value: SerializedEntry;
-  decoded: IsrCachedEntry;
+  // The backend echoes the supplied value by reference for an unchanged version.
+  value: IsrCachedEntry;
 }
 
 function decode(value: unknown): IsrCachedEntry | undefined {
@@ -44,8 +44,7 @@ export function createCoherentCacheStore({
   const local = new LRUCache<string, LocalSnapshot>({
     max,
     maxSize: maxBytes,
-    sizeCalculation: snapshot =>
-      snapshot.decoded.body.byteLength + Buffer.byteLength(snapshot.value.body) + 1024,
+    sizeCalculation: snapshot => snapshot.value.body.byteLength + 1024,
   });
   const pending = new Set<Promise<unknown>>();
   let generation = 0;
@@ -67,6 +66,9 @@ export function createCoherentCacheStore({
     evict();
     return track(run().finally(evict));
   }
+  const claim = backend.claim?.bind(backend);
+  const renew = backend.renew?.bind(backend);
+  const release = backend.release?.bind(backend);
   const invalidateTags = backend.invalidateTags?.bind(backend);
   async function commitValue(
     key: string,
@@ -100,9 +102,48 @@ export function createCoherentCacheStore({
       console.warn('[isr-cache:coherent] background operation failed', error)
     );
   }
+  const validating = new Map<string, Promise<IsrCachedEntry | undefined>>();
+  const reads = new Map<
+    string,
+    { generation: number; task: Promise<IsrCachedEntry | undefined> }
+  >();
+  async function read(key: string, readGeneration: number) {
+    let cached = local.get(key);
+    if (cached && Date.now() >= cached.value.hardExpiresAt) {
+      local.delete(key);
+      cached = undefined;
+    }
+    const snapshot = await backend.read(key, cached);
+    if (destroyed || readGeneration !== generation) return undefined;
+    if (cached && cached.version === snapshot.version && cached.value === snapshot.value) {
+      if (Date.now() < cached.value.hardExpiresAt) return cached.value;
+      local.delete(key);
+      return undefined;
+    }
+    const entry = decode(snapshot.value);
+    if (!entry || Date.now() >= entry.hardExpiresAt) {
+      local.delete(key);
+      return undefined;
+    }
+    local.set(key, { ...snapshot, value: entry });
+    return entry;
+  }
   return {
     backend: 'hybrid',
     coherence: {
+      ...(claim &&
+        release && {
+          claim: (key: string, ttlMs: number) =>
+            destroyed
+              ? Promise.reject(new Error('response cache is closed'))
+              : track(claim(key, ttlMs)),
+          ...(renew && {
+            renew: (key: string, lease: CacheRenderLease, ttlMs: number) =>
+              destroyed ? Promise.resolve(false) : track(renew(key, lease, ttlMs)),
+          }),
+          release: (key: string, lease: CacheRenderLease) =>
+            destroyed ? Promise.resolve() : track(release(key, lease)),
+        }),
       beginRender: () => {
         if (destroyed) return Promise.reject(new Error('response cache is closed'));
         return track(backend.capture());
@@ -111,26 +152,34 @@ export function createCoherentCacheStore({
       seed: (key, entry, lease) => track(commitValue(key, entry, lease, true)),
     },
     get: () => undefined,
-    async getAsync(key) {
-      if (destroyed) return undefined;
+    getAsync(key) {
+      if (destroyed) return Promise.resolve(undefined);
+      const queued = reads.get(key);
+      if (queued && queued.generation === generation) return queued.task;
       const readGeneration = generation;
-      let cached = local.get(key);
-      if (cached && Date.now() >= cached.value.hardExpiresAt) {
-        local.delete(key);
-        cached = undefined;
-      }
-      const snapshot = await track(backend.read(key, cached));
-      if (destroyed || readGeneration !== generation) return undefined;
-      const entry =
-        cached && cached.version === snapshot.version && cached.value === snapshot.value
-          ? cached.decoded
-          : decode(snapshot.value);
-      if (!entry || Date.now() >= entry.hardExpiresAt) {
-        local.delete(key);
-        return undefined;
-      }
-      local.set(key, { ...snapshot, decoded: entry } as LocalSnapshot);
-      return entry;
+      // Coalesce callers waiting for dispatch, not reads already sent. A new request
+      // after a remote publication must never join an older in-flight validation.
+      // Only cold or contended keys wait until the end of the I/O turn. A
+      // solitary warm hit still dispatches immediately in the next microtask.
+      const defer = claim && (!local.has(key) || validating.has(key));
+      const ready = defer ? new Promise<void>(resolve => setImmediate(resolve)) : Promise.resolve();
+      const task = track(
+        ready.then(() => {
+          if (reads.get(key)?.task === task) reads.delete(key);
+          if (destroyed || generation !== readGeneration) return;
+          const check = read(key, readGeneration);
+          if (claim) {
+            validating.set(key, check);
+            const done = () => {
+              if (validating.get(key) === check) validating.delete(key);
+            };
+            void check.then(done, done);
+          }
+          return check;
+        })
+      );
+      reads.set(key, { generation, task });
+      return task;
     },
     set(key, entry) {
       background(backend.capture().then(lease => commit(key, entry, lease)));
@@ -156,7 +205,7 @@ export function createCoherentCacheStore({
     },
     *entries() {
       for (const [key, snapshot] of local.entries()) {
-        yield [key, snapshot.decoded] as [string, IsrCachedEntry];
+        yield [key, snapshot.value] as [string, IsrCachedEntry];
       }
     },
     keys: () => local.keys(),

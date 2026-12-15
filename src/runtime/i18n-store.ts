@@ -42,7 +42,11 @@ function readPath(source: unknown, key: string): unknown {
   let path = runtimeState.keyPathCache.get(key);
   if (!path) {
     path = key.split('.');
-    runtimeState.keyPathCache.set(key, path);
+    // Dynamic keys must not keep paths alive for the entire worker lifetime.
+    if (key.length <= 256) {
+      if (runtimeState.keyPathCache.size >= 4096) runtimeState.keyPathCache.clear();
+      runtimeState.keyPathCache.set(key, path);
+    }
   }
 
   let cur = source;

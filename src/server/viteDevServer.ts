@@ -9,13 +9,7 @@
 
 import net from 'node:net';
 
-import {
-  createServer,
-  loadConfigFromFile,
-  mergeConfig,
-  type ViteDevServer,
-  type InlineConfig,
-} from 'vite';
+import type { ViteDevServer, InlineConfig } from 'vite';
 import { Logger } from '@/logger/Logger';
 
 /** Vite 服务器单例 */
@@ -55,6 +49,7 @@ export async function createViteDevServer(): Promise<ViteDevServer> {
     return viteServer;
   }
 
+  const { createServer, loadConfigFromFile, mergeConfig } = await import('vite');
   const projectRoot = process.cwd();
 
   // 加载用户项目的 vite.config.ts（里面已经通过 createIsrPlugin() 注入了 rsc + react + cache 插件）

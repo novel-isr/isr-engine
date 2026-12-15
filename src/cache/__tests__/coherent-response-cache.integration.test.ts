@@ -96,6 +96,36 @@ describe.skipIf(!url)('coherent response protocol against real Redis', () => {
     return { adapter, backend, store };
   }
 
+  it('fences expired owners and rotates ownership immediately after invalidation', async () => {
+    const first = pod().store.coherence;
+    const second = pod().store.coherence;
+    const key = 'GET:/post';
+    const old = await first.claim!(key, 1000);
+    expect(old).toBeTruthy();
+    expect(await first.renew!(key, old!, 1000)).toBe(true);
+    expect(await second.claim!(key, 1000)).toBeNull();
+    await pod().store.invalidateByTag!('posts');
+    const fresh = await second.claim!(key, 1000);
+    expect(fresh).toBeTruthy();
+    expect(await first.renew!(key, old!, 1000)).toBe(false);
+    await first.release!(key, old!);
+    expect(await first.claim!(key, 1000)).toBeNull();
+    expect(await first.commit(key, entry(), old!)).toBe(false);
+    expect(await second.commit(key, entry('new'), fresh!)).toBe(true);
+
+    const abandoned = await first.claim!(key, 30);
+    expect(abandoned).toBeTruthy();
+    await new Promise(resolve => setTimeout(resolve, 55));
+    expect(await first.renew!(key, abandoned!, 1000)).toBe(false);
+    const replacement = await second.claim!(key, 1000);
+    expect(replacement).toBeTruthy();
+    expect(await first.commit(key, entry(), abandoned!)).toBe(false);
+    await first.release!(key, abandoned!);
+    expect(await first.claim!(key, 1000)).toBeNull();
+    await second.release!(key, replacement!);
+    expect(await first.claim!(key, 1000)).toBeTruthy();
+  });
+
   it('seeds a build snapshot at most once across eviction, restart and invalidation', async () => {
     const first = pod();
     const second = pod();
@@ -475,11 +505,12 @@ describe.skipIf(!url)('coherent response protocol against real Redis', () => {
 
   async function httpPod(
     current: ReturnType<typeof pod>,
-    render: (req: http.IncomingMessage, res: http.ServerResponse) => void
+    render: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+    timing: { singleflightWaitMs?: number; coordinatedWaitMs?: number } = {}
   ) {
     const handler = createIsrCacheHandler(
       { renderMode: 'isr', revalidate: 60 },
-      { store: current.store }
+      { store: current.store, ...timing }
     );
     const server = http.createServer((req, res) => handler(req, res, () => render(req, res)));
     cleanup.push(() => handler.destroy());
@@ -493,6 +524,100 @@ describe.skipIf(!url)('coherent response protocol against real Redis', () => {
     });
     return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
+
+  it('renews a live reservation across multiple windows without a wave of local bypasses', async () => {
+    let renders = 0;
+    const render = (_req: http.IncomingMessage, res: http.ServerResponse) => {
+      const id = ++renders;
+      res.setHeader('content-type', 'text/html');
+      setTimeout(() => res.end(String(id)), 390);
+    };
+    const urls = await Promise.all(
+      [pod(), pod()].map(p => httpPod(p, render, { singleflightWaitMs: 150 }))
+    );
+    const requests = Array.from({ length: 12 }, async (_, i) => {
+      if (i >= 6) await new Promise(resolve => setTimeout(resolve, 230));
+      return (await fetch(urls[i % 2] + '/slow')).text();
+    });
+    expect(new Set(await Promise.all(requests))).toEqual(new Set(['1']));
+    expect(renders).toBe(1);
+  });
+
+  it('bounds waiting for a stuck owner without launching unreserved renders', async () => {
+    const started = deferred<void>();
+    const gate = deferred<void>();
+    let renders = 0;
+    const render = (_req: http.IncomingMessage, res: http.ServerResponse) => {
+      if (++renders > 1) {
+        res.setHeader('content-type', 'text/html');
+        return res.end('replacement');
+      }
+      started.resolve();
+      void gate.promise.then(() => res.end('done'));
+    };
+    const urls = await Promise.all(
+      [pod(), pod()].map(p =>
+        httpPod(p, render, { singleflightWaitMs: 500, coordinatedWaitMs: 100 })
+      )
+    );
+    const owner = fetch(urls[0] + '/slow');
+    await started.promise;
+    try {
+      const results = await Promise.all(urls.map(url => fetch(url + '/slow')));
+      expect(results.map(r => r.status)).toEqual([503, 503]);
+      for (const result of results) expect(result.headers.get('retry-after')).toBe('1');
+      expect(renders).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 550));
+      expect(await (await fetch(urls[0] + '/slow')).text()).toBe('replacement');
+      expect(renders).toBe(2);
+    } finally {
+      gate.resolve();
+      await (await owner).text();
+    }
+  });
+
+  it('re-elects a single local leader if the original client disappears', async () => {
+    let renders = 0;
+    const started = deferred<void>();
+    const url = await httpPod(pod(), (_req, res) => {
+      if (++renders === 1) {
+        started.resolve();
+        return;
+      }
+      res.setHeader('content-type', 'text/html');
+      setTimeout(() => res.end('recovered'), 40);
+    });
+    const first = http.get(url + '/abandoned');
+    first.on('error', () => {});
+    await started.promise;
+    const followers = Array.from({ length: 10 }, async () =>
+      (await fetch(url + '/abandoned')).text()
+    );
+    await new Promise(resolve => setTimeout(resolve, 35));
+    first.destroy();
+    expect(new Set(await Promise.all(followers))).toEqual(new Set(['recovered']));
+    expect(renders).toBe(2);
+  });
+
+  it('shares a cold HTTP render between workers, then allows a new generation', async () => {
+    let renders = 0;
+    const first = pod();
+    const render = (_req: http.IncomingMessage, res: http.ServerResponse) => {
+      cacheTag('posts');
+      const id = ++renders;
+      res.setHeader('content-type', 'text/html');
+      setTimeout(() => res.end('version-' + id), 40);
+    };
+    const urls = await Promise.all([httpPod(first, render), httpPod(pod(), render)]);
+    for (const version of [1, 2]) {
+      if (version === 2) await first.store.invalidateByTag!('posts');
+      const results = await Promise.all(
+        Array.from({ length: 12 }, async (_, i) => (await fetch(urls[i % 2] + '/post')).text())
+      );
+      expect(new Set(results)).toEqual(new Set(['version-' + version]));
+      expect(renders).toBe(version);
+    }
+  });
 
   it('fences a real HTTP render admitted before another handler invalidates without a bus', async () => {
     const first = pod();

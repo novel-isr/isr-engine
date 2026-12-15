@@ -822,3 +822,25 @@ checkedBrowserTest(
     }
   }
 );
+
+checkedBrowserTest(
+  'compact translations survive SSR, hydration and switching dictionary formats',
+  async ({ checkedPage: page }) => {
+    const response = await page.goto(productionUrl('/zh-CN/article'));
+    expect(await response?.text()).toContain('你好 🌏');
+    await waitForHydratedCounter(page);
+    const greeting = () => page.$eval('[data-greeting]', el => el.textContent);
+    expect(await greeting()).toBe('你好 🌏');
+    for (const [path, expected] of [
+      ['/en/article', 'Welcome'],
+      ['/zh-CN/article', '你好 🌏'],
+    ]) {
+      const [flight] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === path + '_.rsc'),
+        page.evaluate(url => history.pushState(null, '', url), path),
+      ]);
+      expect((await flight.text()).includes('"messages":"$')).toBe(path.startsWith('/zh-CN'));
+      await expect.poll(greeting).toBe(expected);
+    }
+  }
+);

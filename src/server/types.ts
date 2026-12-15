@@ -3,7 +3,7 @@
  */
 
 import type { Express } from 'express';
-import type { ProxyTrustPolicy } from '@/types';
+import type { ProxyTrustPolicy } from '../types';
 import type { Server } from 'node:http';
 import type { ViteDevServer } from 'vite';
 

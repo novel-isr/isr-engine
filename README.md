@@ -122,8 +122,16 @@ TTL 与 SWR 单位为秒。`routes` 控制渲染策略；页面路由可使用 `
 
 动态路由匹配成功，但可确认对应资源不存在时，可在页面的 `seo({ markNotFound })` 中调用 `markNotFound()`。引擎返回 HTTP 404，页面组件渲染该路由的缺失状态。
 
+- 生产服务收到突发 SSR GET 请求时，前 16 个直接进入渲染，其余按事件循环每轮最多 8 个分批启动，给已完成的响应留出发送时间。等待队列最多保留 256 个请求，超出后直接处理。这个策略只调度渲染开始时间，不限制并发数。
+- 已有 HTML 和 Flight 快照命中后，压缩中间件可在进程内复用编码结果。每个中间件实例最多缓存 256 个结果、合计 8 MiB 压缩数据，并行准备最多 2 个。页面重新生成后使用新快照，压缩结果不会写入 Redis。
+- 带 CSP nonce 的 HTML 仅在 gzip 下复用静态片段，每次请求独立写入 nonce。体积增量上限取 512 字节与常规 gzip 体积的 5% 中较大的值，超出时继续流式压缩。Brotli 只复用不含动态 nonce 的响应。SSR 和首次渲染仍采用流式输出。
+- 对带构建清单的部署，启动时索引静态文件。新增无扩展名或 `.rsc` 的静态文件需要重启实例才能识别。普通 JS、CSS 和图片仍按请求查找，便于滚动部署时兼容不同版本的资源。
 - 未配置 `runtime.redis.url/host` 时使用进程内存缓存，重启即清空，各实例独立。
 - 显式配置 Redis 后启用远端版本校验和跨实例失效广播，需保留可选依赖 `ioredis`；Redis 连接只读取配置，须如示例显式接入环境变量。多实例共享相同应用的前缀与频道，不同应用/环境使用独立命名空间。
+- 共享 Redis 响应缓存的实例按完整缓存键和发布代次合并渲染。持有者按租期的三分之一续租，普通请求的租期取 `singleflightWaitMs` 与 1 秒的较小值，后台刷新受 `backgroundRevalidateTimeoutMs` 限制。进程退出后，其他实例可在租期结束后接替。主动失效立即废止旧租约，已过期的持有者无法续租、提交或删除新租约。
+- 使用可续租的后端时，`createIsrCacheHandler` 的 `coordinatedWaitMs` 默认 30 秒。若等待到期仍被占用，则返回不可缓存的 HTTP 503 和 `Retry-After: 1`，避免等待者一起回源。首个客户端断开后，等待者重新选出一个渲染者。无共享后端时，普通 MISS 仍使用 `singleflightWaitMs`（默认 5 秒）限制本进程等待。设为 0 时关闭合并。
+- 带私有标记或用户 Cookie 的响应不共享。Redis 不可用时允许跳过缓存直接渲染。若事件循环停顿超过租期、发生网络分区或期间主动失效，可能出现并行回源，写入仍需通过租约校验。
+- 仅已完成全部 Suspense 边界的 SSR 页面直接在 HTML 末尾写入 Flight 数据。仍在等待的边界保留渐进式传输，客户端沿用现有的 Flight 解码器。
 - 登录态、权限相关或个性化页面应配置为 `ssr`，并在业务层验证身份。请求 hooks 与缓存标签不提供访问控制，也不会自动按用户隔离页面。
 - 授权头、普通业务 Cookie，以及 `private`/`no-store` 等响应会触发缓存保护；不要依赖这些保护代替路由策略。`anon` 与实验 Cookie 有专门的共享缓存规则。
 - Server Component 使用 `cacheTag('site-content')` 声明依赖；数据更新成功后，在受业务鉴权保护的服务端代码中 `await revalidateTag('site-content')` 或 `await revalidatePath('/about')`，从 `isr-engine/rsc` 导入。
@@ -186,6 +194,10 @@ curl -fsS -H "x-isr-admin-token: $ISR_OPS_TOKEN" \
 语言切换可从 `isr-engine/runtime` 使用 `<LocaleLink locale="ja" config={i18n}>日本語</LocaleLink>`。
 组件在引擎接管后可操作，沿用当前路径、查询参数和锚点。
 使用 `runtime.i18n.prefixDefault: true` 的站点可选设 `rememberLocale: true`。`LocaleLink` 保存主动切换的语言，下次访问裸根路径时优先采用，带语言前缀的 URL 始终优先。语言协商跳转默认发送 `Cache-Control: no-store`。
+
+大词典站点可以设置 `runtime.i18n.compactFlight: true`，或在 `defineSiteHooks` 的 `intl` 中开启 `compactFlight`。默认关闭。词典加载或刷新时，引擎为仅含字符串及其嵌套对象、JSON 长度至少 2,048 个 UTF-16 码元的词典生成只读快照，复用序列化结果。小词典及含数组、访问器或共享引用等复杂值的词典继续交给 React 处理。页面通过 `getI18n` 读取翻译，无需自行解析。避免再把整份词典作为 Client Component 的 props 传输。
+
+开启前先部署支持该格式的客户端，等待旧客户端退出并更新页面缓存。自定义 Flight 消费者需要同时支持对象和 JSON 字符串两种 `intl.messages` 格式。直接使用 `defineServerEntry` 的 `loadIntl` 时，请在加载阶段提供深度冻结的词典，并在更新时更换对象。
 
 配置字段与默认行为见 [公共配置类型](./src/types/ISRConfig.ts) 和 [默认配置](./src/config/defaults.ts)。
 

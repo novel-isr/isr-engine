@@ -33,6 +33,7 @@ export default [
       '.nyc_output/**',
       'coverage/**',
       'logs/**',
+      'test-results/**',
       'pids/**',
       'tmp/**',
       'temp/**',

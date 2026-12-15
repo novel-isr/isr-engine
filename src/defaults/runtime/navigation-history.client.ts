@@ -5,8 +5,8 @@ let nextLegacyEntry = 0;
 let internalNavigationHistoryMutationDepth = 0;
 
 interface BrowserHistoryTarget {
-  history: History;
-  location: Location;
+  history: Pick<History, 'replaceState' | 'state'>;
+  location: Pick<Location, 'href' | 'hash'>;
 }
 
 interface ResponseLocation {

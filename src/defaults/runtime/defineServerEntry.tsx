@@ -40,10 +40,15 @@ import {
   declareDevClientReferenceStyles,
   runWithDevStyleDeclarationCollection,
 } from './dev-style-declarations.server';
-import { type IntlPayload, type PageSeoMeta, injectSeoMeta, mergePageSeoMeta } from './seo-runtime';
+import {
+  type IntlPayload,
+  type PageSeoMeta,
+  renderPageSeoMeta,
+  mergePageSeoMeta,
+} from './seo-runtime';
 import { injectHeadExtras } from './head-extras-runtime';
 import { runWithI18n } from './i18n-server';
-import { resolvePageRoute, type ResolveRoute } from '../../runtime/routes';
+import { hasPageRoutes, resolvePageRoute, type ResolveRoute } from '../../runtime/routes';
 import {
   isNoAcceptableLocaleError,
   parseLocale,
@@ -62,9 +67,11 @@ import {
   validateActionReference,
 } from './serverActionForm';
 
+import { encodeFlightIntl, type FlightIntl } from './flight-intl';
+
 interface DefaultRscPayload {
   root: React.ReactNode;
-  intl?: IntlPayload | null;
+  intl?: FlightIntl | null;
   /**
    * 页面 SEO meta —— 与 intl 对齐的客户端 head 同步通道。
    * 首屏 SSR 通过 injectSeoMeta 把 meta 注入到 HTML 流；客户端 RSC 导航时
@@ -125,13 +132,14 @@ export interface ServerEntryHooks<C extends ServerCtx = ServerCtx> {
    * 注意：x-trace-id 和 x-render-ms 由 engine 自动注入，**不需要**在这里手动加
    */
   onResponse?: (response: Response, ctx: C) => void | Promise<void>;
+  headExtras?: (ctx: { nonce?: string }) => string | undefined;
   /**
    * 渲染抛错时调用 —— 用于上报 / 打点；engine 仍会按 FallbackChain 走 csr-shell
    * 不要在这里返回 Response —— 兜底由 engine 处理
    */
   onError?: (error: unknown, request: Request, ctx: C) => void | Promise<void>;
   /** URL locale settings exposed by site hooks. */
-  intl?: Partial<I18nConfig>;
+  intl?: Partial<I18nConfig> & { compactFlight?: boolean };
   /**
    * 单页 i18n 数据加载器 —— 返回值经 RSC payload 序列化到客户端
    *
@@ -200,27 +208,31 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
           genTraceId(),
         startedAt: Date.now(),
       };
-      let ctx: C = { ...(requestStore ?? {}), ...engineCtx } as C;
+      let failureContext: C | undefined;
 
       async function reportFailure(error: unknown, responseStatus: number) {
         try {
-          await hooks.onError?.(error, request, { ...ctx, responseStatus });
+          await hooks.onError?.(error, request, {
+            ...(failureContext ?? { ...requestStore, ...engineCtx }),
+            responseStatus,
+          } as C & { responseStatus: number });
         } catch {
           // Observability must not change the HTTP response.
         }
       }
       try {
         request.signal.throwIfAborted();
-        if (hooks.beforeRequest) {
-          const userExt = (await hooks.beforeRequest(request, engineCtx)) ?? {};
-          ctx = { ...(requestStore ?? {}), ...engineCtx, ...userExt } as C;
-        }
+        const userExt = hooks.beforeRequest
+          ? await hooks.beforeRequest(request, engineCtx)
+          : undefined;
+        const ctx = { ...requestStore, ...engineCtx, ...userExt } as C;
+        failureContext = ctx;
         if (requestStore) {
           Object.assign(requestStore, ctx);
         }
 
         // ─── i18n 先加载并进入请求作用域；SEO 可在 page seo 中直接 getI18n() ─────
-        const intl = hooks.loadIntl ? await Promise.resolve(hooks.loadIntl(request, ctx)) : null;
+        const intl = hooks.loadIntl ? await hooks.loadIntl(request, ctx) : null;
         if (intl) {
           (ctx as ServerCtx).intl = intl;
           if (requestStore) {
@@ -229,22 +241,31 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
         }
 
         const renderRequest = parseRenderRequest(request);
-        const url = new URL(renderRequest.url);
         const localeConfig =
           routeI18n ?? (intl?.locale && { locales: [intl.locale], defaultLocale: intl.locale });
-        const localized = localeConfig ? parseLocale(url.pathname, localeConfig) : undefined;
-        if (localized?.hasPrefix) url.pathname = localized.pathname;
+        const localized = localeConfig
+          ? parseLocale(renderRequest.url.pathname, localeConfig)
+          : undefined;
 
-        const routeResolver = (Reflect.get(appRoutes, 'routes') ??
-          Reflect.get(appRoutes, 'default')) as ResolveRoute | undefined;
+        // Hook-only apps need no second URL, route lookup or Promise.all.
+        // Keep route SEO isolated from the URL handed to the component tree.
         const { seoMeta, notFound } = await runWithI18n(intl, async () => {
-          const [page, hookSeoMeta] = await Promise.all([
-            resolvePageRoute(url, routeResolver),
-            hooks.loadSeoMeta
-              ? Promise.resolve(hooks.loadSeoMeta(request, ctx))
-              : Promise.resolve(null),
-          ]);
-          const merged = mergePageSeoMeta(page.seoMeta, hookSeoMeta);
+          let merged: PageSeoMeta | null;
+          let notFound = false;
+          if (hasPageRoutes()) {
+            const url = new URL(renderRequest.url);
+            if (localized?.hasPrefix) url.pathname = localized.pathname;
+            const routeResolver = (Reflect.get(appRoutes, 'routes') ??
+              Reflect.get(appRoutes, 'default')) as ResolveRoute | undefined;
+            const [page, hookSeoMeta] = await Promise.all([
+              resolvePageRoute(url, routeResolver),
+              hooks.loadSeoMeta?.(request, ctx),
+            ]);
+            notFound = page.notFound;
+            merged = mergePageSeoMeta(page.seoMeta, hookSeoMeta);
+          } else {
+            merged = (await hooks.loadSeoMeta?.(request, ctx)) ?? null;
+          }
           const canonical = merged?.canonical;
           const seoMeta =
             localized?.hasPrefix && canonical?.startsWith('/') && !canonical.startsWith('//')
@@ -254,7 +275,7 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
                     canonical === '/' ? `/${localized.locale}` : `/${localized.locale}${canonical}`,
                 }
               : merged;
-          return { seoMeta, notFound: page.notFound };
+          return { seoMeta, notFound };
         });
         if (seoMeta) (ctx as ServerCtx).seoMeta = seoMeta;
 
@@ -262,8 +283,9 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
         // 把当前请求的 CSP nonce 透传给业务，让 inline <script> 能带 nonce 通过 CSP。
         let headExtras: string | undefined;
         try {
-          const headExtrasNonce = request.headers.get('x-csp-nonce') ?? undefined;
-          const raw = hooks.headExtras?.({ nonce: headExtrasNonce });
+          const raw = renderRequest.isRsc
+            ? undefined
+            : hooks.headExtras?.({ nonce: request.headers.get('x-csp-nonce') ?? undefined });
           if (typeof raw === 'string' && raw.length > 0) headExtras = raw;
         } catch {
           // 业务 hook 异常 → 当作没有 headExtras，继续渲染
@@ -274,6 +296,7 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
             reportFailure,
             routeStatus: notFound ? 404 : undefined,
             intl,
+            compactFlight: hooks.intl?.compactFlight,
             seoMeta,
             siteBaseUrl: hooks.siteBaseUrl,
             apiBaseUrl: hooks.apiBaseUrl,
@@ -314,6 +337,7 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
 }
 
 interface PipelineExtras {
+  compactFlight?: boolean;
   reportFailure(error: unknown, responseStatus: number): Promise<void>;
   routeStatus?: 404;
   intl: IntlPayload | null | undefined;
@@ -325,6 +349,9 @@ interface PipelineExtras {
 }
 
 /** 内部固化的 RSC + SSR 协议流水线 —— 用户不可见 */
+type SsrModule = Pick<typeof import('../entry.server.ssr'), 'renderHTML'>;
+let productionSsr: SsrModule | undefined;
+
 async function runRscPipeline(
   renderRequest: RenderRequest,
   extras: PipelineExtras
@@ -333,15 +360,16 @@ async function runRscPipeline(
   const responseRouteStatus = renderRequest.isAction ? undefined : extras.routeStatus;
   const signal = request.signal;
   signal.throwIfAborted();
-  const responseHeaders = new Headers({
-    'content-type': renderRequest.isRsc
-      ? 'text/x-component;charset=utf-8'
-      : 'text/html; charset=utf-8',
-  });
+  const contentType = renderRequest.isRsc
+    ? 'text/x-component;charset=utf-8'
+    : 'text/html; charset=utf-8';
   if (request.method === 'HEAD') {
     // The header-only response has no dependency tags from the component tree.
     markUncacheable();
-    return new Response(null, { status: responseRouteStatus, headers: responseHeaders });
+    return new Response(null, {
+      status: responseRouteStatus,
+      headers: { 'content-type': contentType },
+    });
   }
 
   let returnValue: DefaultRscPayload['returnValue'] | undefined;
@@ -387,13 +415,17 @@ async function runRscPipeline(
   const devStyleDeclarations = import.meta.env.DEV ? [] : undefined;
   const rscPayload: DefaultRscPayload = {
     root: <App url={renderRequest.url} intl={extras.intl ?? undefined} />,
-    intl: extras.intl ?? null,
-    seoMeta: extras.seoMeta ?? null,
-    siteBaseUrl: extras.siteBaseUrl ?? null,
-    routeStatus: extras.routeStatus,
-    formState,
-    returnValue,
   };
+  // Both decoders accept missing optional fields. Don't traverse or encode
+  // absent metadata, including React's explicit undefined wire markers.
+  if (extras.intl != null) {
+    rscPayload.intl = extras.compactFlight ? encodeFlightIntl(extras.intl) : extras.intl;
+  }
+  if (extras.seoMeta != null) rscPayload.seoMeta = extras.seoMeta;
+  if (extras.siteBaseUrl != null) rscPayload.siteBaseUrl = extras.siteBaseUrl;
+  if (extras.routeStatus !== undefined) rscPayload.routeStatus = extras.routeStatus;
+  if (formState !== undefined) rscPayload.formState = formState;
+  if (returnValue !== undefined) rscPayload.returnValue = returnValue;
   const renderOptions = { temporaryReferences, signal, onError: createRenderErrorHandler(signal) };
   const rscStream = import.meta.env.DEV
     ? runWithDevStyleDeclarationCollection(
@@ -407,15 +439,15 @@ async function runRscPipeline(
     : renderToReadableStream<DefaultRscPayload>(rscPayload, renderOptions);
 
   if (renderRequest.isRsc) {
-    return new Response(rscStream, {
-      status: actionStatus ?? responseRouteStatus,
-      headers: responseHeaders,
-    });
+    const status = actionStatus ?? responseRouteStatus;
+    const response = status ? new Response(rscStream, { status }) : new Response(rscStream);
+    response.headers.set('content-type', contentType);
+    return response;
   }
 
-  const ssrEntry = await import.meta.viteRsc.loadModule<
-    Pick<typeof import('../entry.server.ssr'), 'renderHTML'>
-  >('ssr', 'index');
+  const ssrEntry =
+    productionSsr ?? (await import.meta.viteRsc.loadModule<SsrModule>('ssr', 'index'));
+  if (import.meta.env.PROD) productionSsr = ssrEntry;
 
   // CSP nonce —— 由上游 createCspNonceMiddleware 生成并写到 req header 'x-csp-nonce'。
   // React 19 renderToReadableStream 接 nonce 选项后，自动给所有内联 script (RSC payload、
@@ -432,10 +464,11 @@ async function runRscPipeline(
     signal,
   });
 
-  responseHeaders.set('x-render-strategy', ssrResult.csrShellFallback ? 'csr-shell' : 'rsc-ssr');
-  responseHeaders.set('x-fallback-used', ssrResult.csrShellFallback ? 'true' : 'false');
+  const responseHeaders: Record<string, string> = { 'content-type': contentType };
+  responseHeaders['x-render-strategy'] = ssrResult.csrShellFallback ? 'csr-shell' : 'rsc-ssr';
+  responseHeaders['x-fallback-used'] = ssrResult.csrShellFallback ? 'true' : 'false';
   if (ssrResult.csrShellFallback) {
-    responseHeaders.set('x-fallback-target', 'client createRoot fallback shell');
+    responseHeaders['x-fallback-target'] = 'client createRoot fallback shell';
   }
 
   // SSR HTML stream pipeline —— 仅在非 csr-shell 兜底时注入（csr-shell 的 head 已固化）：
@@ -445,17 +478,10 @@ async function runRscPipeline(
   // 两者都脱离 React 树，不进 client RSC payload，不会触发 hydration mismatch。
   let finalStream = ssrResult.stream;
   if (!ssrResult.csrShellFallback) {
-    if (extras.seoMeta) {
-      finalStream = injectSeoMeta(
-        finalStream,
-        extras.seoMeta,
-        extras.siteBaseUrl,
-        extras.routeStatus
-      );
-    }
-    if (extras.headExtras) {
-      finalStream = injectHeadExtras(finalStream, extras.headExtras);
-    }
+    const seo = extras.seoMeta
+      ? renderPageSeoMeta(extras.seoMeta, extras.siteBaseUrl, extras.routeStatus)
+      : undefined;
+    finalStream = injectHeadExtras(finalStream, extras.headExtras, seo);
   }
 
   return new Response(finalStream, {

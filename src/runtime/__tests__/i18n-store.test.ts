@@ -40,6 +40,20 @@ describe('i18n-store', () => {
     expect(getI18n('nav.home')).toBe('Accueil');
     expect(getI18nLocale()).toBe('fr');
   });
+
+  it('bounds the shared translation path cache for dynamic keys', () => {
+    const { keyPathCache } = (
+      globalThis as typeof globalThis & {
+        __ISR_ENGINE_I18N_RUNTIME_STATE__: { keyPathCache: Map<string, string[]> };
+      }
+    ).__ISR_ENGINE_I18N_RUNTIME_STATE__;
+    setClientI18n({ locale: 'en', messages: { title: 'Home' } });
+    for (let i = 0; i < 8200; i++) getI18n('dynamic.' + i);
+    getI18n('x'.repeat(10000));
+    expect(keyPathCache.size).toBeLessThanOrEqual(4096);
+    expect(keyPathCache.has('x'.repeat(10000))).toBe(false);
+    expect(getI18n('title')).toBe('Home');
+  });
 });
 
 async function importStoreCopy(name: string): Promise<typeof I18nStore> {

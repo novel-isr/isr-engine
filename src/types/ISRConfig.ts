@@ -112,6 +112,8 @@ export interface RuntimeLanguageCatalogConfig {
 }
 
 export interface RuntimeI18nConfig {
+  /** Use a read-only dictionary snapshot and compact Flight transport for large translations. */
+  compactFlight?: boolean;
   /** 支持的 locale 列表，用于 URL locale 前缀解析和请求协商 */
   locales: readonly string[];
   /** 默认 locale；不配置时取 locales[0] */

@@ -415,7 +415,7 @@ export async function createProductionRuntime(
     // Immutable SSG HTML seeds the response cache below; it must not bypass invalidation.
 
     // 客户端资源先于响应缓存；HTML 由下面的清单索引和 SSG 缓存管理。
-    app.use(createStaticAssetMiddleware(clientDir));
+    app.use(createStaticAssetMiddleware(clientDir, staticCspIndex.assetPaths));
 
     // /assets/* 404 guard —— 走到这里说明 express.static 没找到文件（fallthrough）。
     // 资产路径绝不可走 SSR fallback：浏览器 strict MIME 检查会因拿到 text/html 拒绝
@@ -628,15 +628,57 @@ export function createProductionRequestHandler(
   handler: (request: Request) => Promise<Response>,
   onError: (error: unknown, req: express.Request, res: express.Response) => void
 ): express.RequestHandler {
+  // Static-file misses used to yield to I/O before SSR. Without that yield a burst
+  // of renders can monopolize the loop while earlier responses wait to flush.
+  // Batch starts only, never wait on a render to finish. Each await resumes in
+  // the caller's own request context. Bound the local backlog under overload.
+  const burstLimit = 16;
+  let available = burstLimit;
+  // Fixed-size FIFO. A full ring hands its oldest slot to the event loop
+  // first. A cancelled waiter resolves immediately and costs no start budget.
+  type Waiter = () => void;
+  const ring: (Waiter | undefined)[] = new Array(512);
+  let head = 0;
+  let depth = 0;
+  function admitOldest() {
+    while (depth) {
+      const waiter = ring[head];
+      ring[head] = undefined;
+      head = (head + 1) % ring.length;
+      depth--;
+      if (waiter) {
+        waiter();
+        return;
+      }
+    }
+  }
+  function drainStarts() {
+    if (!depth) {
+      available = burstLimit;
+      return;
+    }
+    setImmediate(drainStarts);
+    for (let i = 0; i < burstLimit && depth; i++) admitOldest();
+  }
   return async (req, res) => {
-    const controller = new AbortController();
+    if (req.aborted || res.destroyed) return;
+    let activeRender: AbortController | undefined;
+    let index = -1;
+    let waiting: Waiter | undefined;
+    let cancelled = false;
     const cleanup = () => {
+      activeRender = undefined;
       req.removeListener('aborted', onAborted);
       res.removeListener('close', onClose);
       res.removeListener('finish', cleanup);
     };
     const onAborted = () => {
-      controller.abort(new DOMException('Client disconnected', 'AbortError'));
+      cancelled = true;
+      if (waiting && ring[index] === waiting) {
+        ring[index] = undefined;
+        waiting();
+      }
+      activeRender?.abort(new DOMException('Client disconnected', 'AbortError'));
       cleanup();
     };
     const onClose = () => {
@@ -646,9 +688,26 @@ export function createProductionRequestHandler(
     req.once('aborted', onAborted);
     res.once('close', onClose);
     res.once('finish', cleanup);
-    if (req.aborted || res.destroyed) onAborted();
+    if (req.method === 'GET' && res.getHeader('X-Resolved-Mode') === 'ssr') {
+      if (available === burstLimit) setImmediate(drainStarts);
+      if (available > 0) available--;
+      else {
+        if (depth === ring.length) admitOldest();
+        index = (head + depth++) % ring.length;
+        await new Promise<void>(resume => {
+          waiting = resume;
+          ring[index] = resume;
+        });
+        waiting = undefined;
+        if (cancelled || req.aborted || res.destroyed || res.writableFinished) {
+          cleanup();
+          return;
+        }
+      }
+    }
+    const controller = new AbortController();
+    activeRender = controller;
     try {
-      if (controller.signal.aborted) return;
       const response = await handler(nodeToWebRequest(req, controller.signal));
       if (controller.signal.aborted) {
         // Upstream cleanup is cooperative: a stalled cancel hook must not retain
@@ -678,23 +737,22 @@ export function nodeToWebRequest(req: express.Request, signal?: AbortSignal): Re
   const proto = selected === 'https' || selected === 'http' ? selected : transport;
   const url = `${proto}://${host}${req.url}`;
 
-  const headers = new Headers();
-  for (const [k, v] of Object.entries(req.headers)) {
-    if (v == null) continue;
-    if (Array.isArray(v)) {
-      for (const vv of v) headers.append(k, vv);
-    } else {
-      headers.set(k, String(v));
-    }
-  }
-
   const method = req.method || 'GET';
-  const init: RequestInit & { duplex?: 'half' } = { method, headers, signal };
+  const init: RequestInit & { duplex?: 'half' } = { method, signal };
   if (method !== 'GET' && method !== 'HEAD') {
     init.body = (rawRequestBodies.get(req) ?? Readable.toWeb(req)) as unknown as BodyInit;
     init.duplex = 'half';
   }
-  return new Request(url, init);
+  const request = new Request(url, init);
+  const headers = request.headers;
+  for (const k in req.headers) {
+    if (!Object.hasOwn(req.headers, k)) continue;
+    const value = req.headers[k];
+    if (Array.isArray(value)) {
+      for (const item of value) headers.append(k, item);
+    } else if (value != null) headers.set(k, value);
+  }
+  return request;
 }
 
 export async function pipeWebResponse(response: Response, res: express.Response): Promise<void> {
@@ -718,38 +776,52 @@ export async function pipeWebResponse(response: Response, res: express.Response)
     return;
   }
 
-  const nodeReadable = Readable.fromWeb(
-    response.body as unknown as import('node:stream/web').ReadableStream
-  );
-  await new Promise<void>((resolve, reject) => {
-    const cleanup = () => {
-      res.removeListener?.('close', onClose);
-      res.removeListener?.('error', onError);
-    };
-    const onClose = () => {
-      nodeReadable.destroy(); // fromWeb forwards destruction to reader.cancel().
-      cleanup();
-      resolve();
-    };
-    const onError = (error: Error) => {
-      nodeReadable.destroy();
-      cleanup();
-      reject(error);
-    };
-    res.once('close', onClose);
-    res.once('error', onError);
-    nodeReadable.once('end', () => {
-      cleanup();
-      resolve();
-    });
-    nodeReadable.once('error', error => {
-      cleanup();
-      if (res.headersSent) res.destroy?.(error);
-      reject(error);
-    });
-    if (res.destroyed) onClose();
-    else nodeReadable.pipe(res);
-  });
+  // Avoid a second stream buffer. Read another React frame only when Node can accept it.
+  const reader = response.body.getReader();
+  let closed = false;
+  let failure: Error | undefined;
+  let resume: (() => void) | undefined;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    void reader.cancel(failure).catch(() => undefined);
+    resume?.();
+  };
+  const fail = (error: Error) => {
+    failure = error;
+    close();
+  };
+  res.once('close', close);
+  res.once('error', fail);
+  try {
+    if (res.destroyed) close();
+    while (!closed) {
+      const frame = await reader.read();
+      if (closed) break;
+      if (frame.done) {
+        res.end();
+        break;
+      }
+      if (!res.write(frame.value) && !closed && !res.destroyed) {
+        await new Promise<void>(resolve => {
+          resume = resolve;
+          res.once('drain', resolve);
+        });
+        if (resume) res.removeListener?.('drain', resume);
+        resume = undefined;
+      }
+      if (res.destroyed) close();
+    }
+    if (failure) throw failure;
+  } catch (error) {
+    close();
+    if (res.headersSent && !res.destroyed) res.destroy?.(error as Error);
+    throw error;
+  } finally {
+    res.removeListener?.('close', close);
+    res.removeListener?.('error', fail);
+    reader.releaseLock();
+  }
 }
 
 /** Static HTML can only be served from the build index validated before startup. */
@@ -816,6 +888,8 @@ function createStaticHtmlMiddlewareWithLimiter(
 
 /** Asset serving must never discover HTML outside the validated build manifest. */
 function normalizeStaticAssetPathname(pathname: string): string {
+  // Simple page paths require neither URL parsing nor decoding.
+  if (/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]*(?:\.rsc)?$/.test(pathname)) return pathname;
   // Preserve origin-form leading slashes; //file.html is a path, never an authority.
   return path.posix.normalize(
     decodeURIComponent(new URL(`http://localhost${pathname}`).pathname).replaceAll('\\', '/')
@@ -845,7 +919,10 @@ export function createSeoRequestMiddleware(
   };
 }
 
-export function createStaticAssetMiddleware(clientDir: string): express.RequestHandler {
+export function createStaticAssetMiddleware(
+  clientDir: string,
+  assetPaths?: ReadonlySet<string>
+): express.RequestHandler {
   const assets = express.static(clientDir, {
     index: false,
     redirect: false,
@@ -867,7 +944,10 @@ export function createStaticAssetMiddleware(clientDir: string): express.RequestH
       res.status(400).end();
       return;
     }
-    if (['.html', '.htm'].includes(path.posix.extname(pathname).toLowerCase())) return next();
+    const ext = path.posix.extname(pathname).toLowerCase();
+    if (ext === '.html' || ext === '.htm') return next();
+    // Keep conventional assets available even when added by a rolling deployment.
+    if (assetPaths && (!ext || ext === '.rsc') && !assetPaths.has(pathname)) return next();
     assets(req, res, next);
   };
 }

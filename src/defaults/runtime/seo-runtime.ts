@@ -1,3 +1,4 @@
+import { injectHeadExtras } from './head-extras-runtime';
 /**
  * SEO + i18n 运行时载荷类型 + 注入 helper
  *
@@ -131,53 +132,13 @@ export function renderPageSeoMeta(meta: PageSeoMeta, baseUrl?: string, routeStat
 // 老实现是在 </head> 之前 append，结果用户 SSR 的 <title> 会先出现并胜出 → SEO 失效。
 // 现在正则匹配 `<head ...>`（含属性）后立刻塞入用户的 PageSeoMeta。
 
-const HEAD_OPEN_RE = /<head\b[^>]*>/i;
-
 export function injectSeoMeta(
   source: ReadableStream<Uint8Array>,
   meta: PageSeoMeta,
   baseUrl?: string,
   routeStatus?: 404
 ): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  const injection = '\n    ' + renderPageSeoMeta(meta, baseUrl, routeStatus) + '\n';
-
-  let buffer = '';
-  let injected = false;
-  // 防止 <head 被切成两个 chunk —— 保留尾部窗口
-  const SAFE_KEEP = 256;
-
-  const transform = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      if (injected) {
-        controller.enqueue(chunk);
-        return;
-      }
-      buffer += decoder.decode(chunk, { stream: true });
-      const m = HEAD_OPEN_RE.exec(buffer);
-      if (m) {
-        const cutAt = m.index + m[0].length;
-        const before = buffer.slice(0, cutAt);
-        const after = buffer.slice(cutAt);
-        controller.enqueue(encoder.encode(before + injection + after));
-        buffer = '';
-        injected = true;
-        return;
-      }
-      if (buffer.length > SAFE_KEEP) {
-        const emit = buffer.slice(0, buffer.length - SAFE_KEEP);
-        buffer = buffer.slice(buffer.length - SAFE_KEEP);
-        controller.enqueue(encoder.encode(emit));
-      }
-    },
-    flush(controller) {
-      const tail = buffer + decoder.decode();
-      if (tail) controller.enqueue(encoder.encode(tail));
-    },
-  });
-
-  return source.pipeThrough(transform);
+  return injectHeadExtras(source, undefined, renderPageSeoMeta(meta, baseUrl, routeStatus));
 }
 
 const managedTitles = new WeakMap<HTMLTitleElement, { base: string; applied: string }>();

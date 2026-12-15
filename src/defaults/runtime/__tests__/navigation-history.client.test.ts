@@ -23,7 +23,7 @@ describe('RSC navigation history synchronization', () => {
     syncBrowserUrlToFinalRedirect(
       responseAt('http://localhost:3000/article_.rsc'),
       'http://localhost:3000/article_.rsc',
-      browser as unknown as Window
+      browser
     );
 
     expect(replacements).toBe(0);
@@ -43,7 +43,7 @@ describe('RSC navigation history synchronization', () => {
     syncBrowserUrlToFinalRedirect(
       responseAt('http://localhost:3000/canonical_.rsc'),
       'http://localhost:3000/legacy_.rsc',
-      browser as unknown as Window
+      browser
     );
 
     expect(replacements).toBe(0);
@@ -63,7 +63,7 @@ describe('RSC navigation history synchronization', () => {
     syncBrowserUrlToFinalRedirect(
       responseAt('http://localhost:3000/canonical_.rsc?from=server'),
       'http://localhost:3000/legacy_.rsc?from=nav',
-      browser as unknown as Window
+      browser
     );
 
     expect(internalStates).toEqual([true]);

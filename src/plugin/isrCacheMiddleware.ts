@@ -1,3 +1,4 @@
+import { encodeCachedResponse } from '../server/compressedReplay';
 import { compileCspNonceTemplate, instantiateCspNonceTemplate } from '../security/cspNonceTemplate';
 import type { CacheRenderLease } from '../cache/ResponseCacheBackend';
 /**
@@ -232,16 +233,13 @@ export interface IsrCacheMiddlewareOptions {
    */
   maxCachedBodyBytes?: number;
   /**
-   * MISS 回源 single-flight 等待上限（毫秒）。默认 5_000。
-   *
-   * 现象：当 N 个并发请求同时 MISS 同一 key 时，第一个会触发渲染 + 入缓存，其余的会
-   * 等这个渲染完成（最多等 singleflightWaitMs），等到则读一次 cache，HIT 直接回放；
-   * 等不到（渲染慢或挂了）则 follower 自己走原始 MISS 路径继续渲染（fail-open，
-   * 防止首请求异常导致全部 follower 永久卡死）。
-   *
+   * 本地 MISS 等待上限（默认 5 秒）。超时则允许单独渲染。
+   * 使用可续租的共享缓存时，此值仅限制单次租期，等待上限由 coordinatedWaitMs 控制。
    * 设 0 关闭（不推荐——失去 thundering herd 保护，缓存击穿瞬间会把上游打挂）。
    */
   singleflightWaitMs?: number;
+  /** 可续租的共享缓存单独限制等待总时长（默认 30 秒）。超时且仍有持有者时返回 503，避免并发回源。 */
+  coordinatedWaitMs?: number;
 }
 
 /**
@@ -490,6 +488,13 @@ export function createIsrCacheHandler(
   const seeded = new Map<string, Promise<StaticSeedResult>>();
   const internalToken = randomBytes(24).toString('hex');
   const singleflightWaitMs = options.singleflightWaitMs ?? 5_000;
+  if (
+    options.coordinatedWaitMs !== undefined &&
+    (!Number.isSafeInteger(options.coordinatedWaitMs) ||
+      options.coordinatedWaitMs <= 0 ||
+      options.coordinatedWaitMs > 2147483647)
+  )
+    throw new RangeError('invalid coordinatedWaitMs');
   const maxCachedBodyBytes = options.maxCachedBodyBytes ?? 5 * 1024 * 1024;
   const prefetchOnHit = options.prefetchOnHit;
   const prefetchCooldownMs = options.prefetchCooldownMs ?? 30_000;
@@ -505,7 +510,7 @@ export function createIsrCacheHandler(
    * MISS 回源 single-flight 锁 —— key 到 deferred promise；首请求开始渲染时注册,
    * captureAndStore.onFinish 触发 resolve，并发 follower 通过 await 该 promise + 重读 cache 实现 HIT 回放。
    */
-  const inflightRegens = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+  const inflightRegens = new Map<string, RenderSlot>();
   /**
    * bg revalidate 失败 cache key → 失败时间戳。LRU 上限防止失败 key 暴增导致内存泄漏。
    * STALE 路径在 BG_FAILURE_RECENT_WINDOW_MS 内会把响应头标记为 'swr-bg-failed-recent'，
@@ -649,36 +654,38 @@ export function createIsrCacheHandler(
     }
   });
 
+  const context: HandleContext = {
+    cache,
+    rules,
+    revalidating,
+    l2ReadTimeoutMs,
+    bgTimeoutMs,
+    variantIsolation,
+    experimentIndependentStaticSeed: config?.ssg?.experimentIndependent === true,
+    variantCookieName,
+    i18n: config?.runtime?.i18n,
+    hostIsolation,
+    metricRouteLabel: config?.server?.ops?.metrics?.routeLabel,
+    cacheKeyPrefix,
+    inflightRegens,
+    singleflightWaitMs,
+    coordinatedWaitMs: options.coordinatedWaitMs ?? 30_000,
+    maxCachedBodyBytes,
+    prefetchOnHit,
+    prefetchCooldownMs,
+    prefetchCooldown,
+    bgRevalidateFailures,
+    development: options.development ?? false,
+    state,
+    internalToken,
+    pathTagPrefix: `__isr_path:${cacheNamespace}:`,
+    staticSeed: options.staticSeed,
+    staticSeedInfo: options.staticSeedInfo,
+    staticSeedAdmission: options.staticSeedAdmission,
+    seeded,
+  };
   const handler = ((req: IncomingMessage, res: ServerResponse, next: Connect.NextFunction) => {
-    void handleRequest(req, res, next, {
-      cache,
-      rules,
-      revalidating,
-      l2ReadTimeoutMs,
-      bgTimeoutMs,
-      variantIsolation,
-      experimentIndependentStaticSeed: config?.ssg?.experimentIndependent === true,
-      variantCookieName,
-      i18n: config?.runtime?.i18n,
-      hostIsolation,
-      metricRouteLabel: config?.server?.ops?.metrics?.routeLabel,
-      cacheKeyPrefix,
-      inflightRegens,
-      singleflightWaitMs,
-      maxCachedBodyBytes,
-      prefetchOnHit,
-      prefetchCooldownMs,
-      prefetchCooldown,
-      bgRevalidateFailures,
-      development: options.development ?? false,
-      state,
-      internalToken,
-      pathTagPrefix: `__isr_path:${cacheNamespace}:`,
-      staticSeed: options.staticSeed,
-      staticSeedInfo: options.staticSeedInfo,
-      staticSeedAdmission: options.staticSeedAdmission,
-      seeded,
-    }).catch(err => {
+    void handleRequest(req, res, next, context).catch(err => {
       logger.warn('ISR cache handler 异常，回退到下游处理:', err);
       if (!res.headersSent) {
         setHeaderOnce(res, 'X-Cache-Status', 'BYPASS');
@@ -874,6 +881,14 @@ export function createIsrCacheMiddleware(
   };
 }
 
+interface RenderSlot {
+  promise: Promise<void>;
+  resolve: () => void;
+  replaceAfter?: number;
+  retry?: boolean;
+  busy?: boolean;
+}
+
 interface HandleContext {
   cache: IsrCacheStore;
   rules: RoutingRules;
@@ -887,8 +902,9 @@ interface HandleContext {
   hostIsolation: boolean;
   metricRouteLabel?: (pathname: string) => string;
   cacheKeyPrefix: string;
-  inflightRegens: Map<string, { promise: Promise<void>; resolve: () => void }>;
+  inflightRegens: Map<string, RenderSlot>;
   singleflightWaitMs: number;
+  coordinatedWaitMs: number;
   maxCachedBodyBytes: number;
   prefetchOnHit?: (ctx: { path: string; cacheKey: string }) => string[] | Promise<string[]>;
   prefetchCooldownMs: number;
@@ -1009,15 +1025,17 @@ async function handleRequest(
     return Promise.resolve();
   }
 
-  const requestDirectives = parseCacheDirectives(req.headers['cache-control']);
+  const control = req.headers['cache-control'];
+  const requestDirectives = control ? parseCacheDirectives(control) : undefined;
   const logicalPath = stripRscSuffix(stripQuery(url));
   const pragmaNoCache =
-    req.headers['cache-control'] === undefined &&
+    control === undefined &&
+    req.headers.pragma !== undefined &&
     parseCacheDirectives(req.headers.pragma).has('no-cache');
   if (
     hasPrivateRequest(req, ctx.variantCookieName, ctx.i18n, logicalPath) ||
-    requestDirectives.has('no-store') ||
-    requestDirectives.has('no-cache') ||
+    requestDirectives?.has('no-store') ||
+    requestDirectives?.has('no-cache') ||
     pragmaNoCache
   ) {
     setHeaderOnce(res, 'X-Cache-Status', 'BYPASS');
@@ -1169,7 +1187,7 @@ async function handleRequest(
 
   // Request age constraints apply to every representation, including build seeds.
   // Rendering origin without cache admission preserves the shared entry for other requests.
-  const maxAgeValues = requestDirectives.get('max-age');
+  const maxAgeValues = requestDirectives?.get('max-age');
   if (maxAgeValues) {
     const valid = maxAgeValues.every(value => value !== undefined && /^\d+$/.test(value));
     const maxAge = valid ? Math.min(...maxAgeValues.map(value => Number(value))) : -1;
@@ -1209,17 +1227,21 @@ async function handleRequest(
 
   // ─── MISS single-flight：并发 MISS 合并成 1 次回源 ───
   // 首请求注册 inflight，后续 follower 等其完成后重读 cache HIT 回放。
-  // 等待超时（singleflightWaitMs）则 follower 退化为各自走 MISS（fail-open，
-  // 避免首请求异常时所有 follower 永久卡死）。
-  let ownedSlot: { promise: Promise<void>; resolve: () => void } | undefined;
+  // 本地缓存超时允许独立渲染。共享缓存持有有效租约期间不得并发回源。
+  let ownedSlot: RenderSlot | undefined;
   if (ctx.singleflightWaitMs > 0) {
-    const existing = ctx.inflightRegens.get(cacheKey);
-    if (existing) {
-      try {
-        await raceWithTimeout(existing.promise, ctx.singleflightWaitMs);
-      } catch {
-        /* leader 异常退出由 finally release 处理；follower 直接重读 cache */
-      }
+    const deadline = performance.now() + renderWait(ctx);
+    for (;;) {
+      const existing = ctx.inflightRegens.get(cacheKey);
+      // A hung renderer can outlive its Redis key. Let one new local
+      // requester run election again once the maximum renewal horizon passes.
+      if (
+        !existing ||
+        (existing.replaceAfter !== undefined && performance.now() >= existing.replaceAfter)
+      )
+        break;
+      const remaining = deadline - performance.now();
+      if (remaining > 0) await raceWithTimeout(existing.promise, remaining);
       if (!isActive()) return;
       let recheck = ctx.cache.get(cacheKey);
       if (!recheck && ctx.cache.getAsync) {
@@ -1248,7 +1270,26 @@ async function handleRequest(
         );
         return;
       }
-      // 等不到 / 还是没有：fail-open，自己走 MISS
+      if (ctx.cache.coherence?.claim) {
+        if (ctx.cache.coherence.renew) {
+          if (
+            existing.busy ||
+            ctx.inflightRegens.get(cacheKey) === existing ||
+            performance.now() >= deadline
+          ) {
+            renderBusy(res);
+            return;
+          }
+          // A disconnected or superseded leader produced no shareable result.
+          // Re-enter election synchronously, preserving this follower's deadline.
+          if (existing.retry) continue;
+        }
+        // Successful private/no-store responses must still render independently.
+        res.setHeader('X-Cache-Status', 'BYPASS');
+        next();
+        return;
+      }
+      break; // Local-only fallback.
     }
     // 注册自己为 leader —— deferred resolver 模式：先声明再被 Promise 构造器覆盖
     let resolveFn!: () => void;
@@ -1256,10 +1297,148 @@ async function handleRequest(
       resolveFn = resolve;
     });
     ownedSlot = { promise, resolve: resolveFn };
+    if (ctx.cache.coherence?.renew) ownedSlot.replaceAfter = deadline + renderTtl(ctx, false);
     ctx.inflightRegens.set(cacheKey, ownedSlot);
   }
 
   await runMissPath(req, res, next, ctx, resolved, cacheKey, null, isActive, ownedSlot);
+}
+
+function renderWait(ctx: HandleContext) {
+  return ctx.cache.coherence?.renew ? ctx.coordinatedWaitMs : ctx.singleflightWaitMs;
+}
+
+function renderBusy(res: ServerResponse) {
+  res
+    .writeHead(503, { 'Retry-After': '1', 'Cache-Control': 'no-store', 'X-Cache-Status': 'BYPASS' })
+    .end();
+}
+
+function renderTtl(ctx: HandleContext, background: boolean) {
+  const window = background ? ctx.bgTimeoutMs : ctx.singleflightWaitMs;
+  return Math.ceil(ctx.cache.coherence?.renew ? Math.min(window, 1000) : window);
+}
+
+// Only one heartbeat may be in flight. Never revive a lost reservation, nor
+// hold a key indefinitely when the renderer hangs or the process disappears.
+function keepReservation(
+  ctx: HandleContext,
+  key: string,
+  lease: CacheRenderLease,
+  background: boolean
+) {
+  const store = ctx.cache.coherence;
+  const renew = store?.renew?.bind(store);
+  if (!renew) return;
+  const ttl = renderTtl(ctx, background);
+  const deadline = performance.now() + (background ? ctx.bgTimeoutMs : ctx.coordinatedWaitMs);
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout>;
+  const schedule = () => {
+    timer = setTimeout(
+      async () => {
+        if (stopped || performance.now() >= deadline) return;
+        try {
+          const renewed = await renew(key, lease, ttl);
+          if (renewed && !stopped) schedule();
+        } catch (error) {
+          logger.warn('Render reservation renewal failed', error);
+        }
+      },
+      Math.max(1, Math.floor(ttl / 3))
+    );
+    timer.unref?.();
+  };
+  schedule();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}
+
+// One local leader per key competes for a short Redis reservation. Contenders
+// read only committed, validated responses. Failure or timeout never permits an
+// unfenced write. Background requests have already served their stale response.
+async function reserveRender(
+  ctx: HandleContext,
+  key: string,
+  res: ServerResponse,
+  background: boolean,
+  isActive: () => boolean
+): Promise<CacheRenderLease | undefined> {
+  const store = ctx.cache;
+  const coherence = store.coherence;
+  if (!coherence) return;
+  if (!coherence.claim || !coherence.release || !store.getAsync || !(ctx.singleflightWaitMs > 0))
+    return raceWithTimeout(coherence.beginRender(), ctx.l2ReadTimeoutMs);
+
+  const started = performance.now();
+  const deadline = started + renderWait(ctx);
+  const ttl = renderTtl(ctx, background);
+  const release = (lease: CacheRenderLease) => {
+    void coherence
+      .release?.(key, lease)
+      .catch(error => logger.warn('Render reservation release failed', error));
+  };
+  // Check promptly during short renders. Bound polling for slow origins.
+  let backoff = 4;
+  while (isActive()) {
+    const claim = coherence.claim(key, ttl);
+    const lease = await raceWithTimeout(claim, ctx.l2ReadTimeoutMs);
+    if (lease === undefined) {
+      // A timed-out Redis write might still have succeeded.
+      void claim
+        .then(late => {
+          if (late) release(late);
+        })
+        .catch(() => undefined);
+      return;
+    }
+    if (lease) {
+      // Close the race between our initial MISS and the previous owner's commit.
+      let keep = false;
+      try {
+        if (!isActive()) return;
+        const current = await raceWithTimeout(store.getAsync(key), ctx.l2ReadTimeoutMs);
+        if (!isActive()) return;
+        if (current && current.expiresAt > Date.now()) {
+          if (background) res.writeHead(204).end();
+          else replayCachedEntry(ctx, res, current, key, 'HIT');
+          return;
+        }
+        keep = true;
+        return lease;
+      } finally {
+        if (!keep) release(lease);
+      }
+    }
+    if (!isActive()) return;
+    if (background) {
+      res.writeHead(204).end();
+      return;
+    }
+    // A read sees a publication immediately. Avoid a second Lua call on
+    // every poll while the current owner is still likely to be rendering.
+    const nextClaim = performance.now() + Math.min(50, ttl / 3);
+    do {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        if (coherence.renew) renderBusy(res);
+        return;
+      }
+      await new Promise(resolve =>
+        setTimeout(resolve, Math.min(remaining, backoff + Math.random() * 2))
+      );
+      if (!isActive()) return;
+      const fresh = await raceWithTimeout(store.getAsync(key), ctx.l2ReadTimeoutMs);
+      if (!isActive()) return;
+      if (fresh && fresh.expiresAt > Date.now()) {
+        replayCachedEntry(ctx, res, fresh, key, 'HIT');
+        return;
+      }
+      if (performance.now() - started > 60) backoff = Math.min(backoff * 2, 50);
+    } while (isActive() && performance.now() < Math.min(nextClaim, deadline));
+  }
 }
 
 /**
@@ -1274,7 +1453,7 @@ async function runMissPath(
   cacheKey: string,
   bgRevalidateKey: string | null,
   isActive: () => boolean,
-  ownedSlot?: { promise: Promise<void>; resolve: () => void }
+  ownedSlot?: RenderSlot
 ): Promise<void> {
   if (!res.getHeader('X-Cache-Status')) {
     res.setHeader('X-Cache-Status', 'MISS');
@@ -1306,9 +1485,13 @@ async function runMissPath(
       slot.resolve();
     };
     const onClose = (): void => {
-      if (!res.writableFinished) releaseSingleflight();
+      if (!res.writableFinished) {
+        slot.retry = true;
+        releaseSingleflight();
+      }
     };
     const onFinish = (): void => {
+      if (res.statusCode === 503) slot.busy = true;
       if (admission) void admission.finally(releaseSingleflight).catch(() => undefined);
       else releaseSingleflight();
     };
@@ -1319,10 +1502,37 @@ async function runMissPath(
   let renderLease: CacheRenderLease | undefined;
   if (ctx.cache.coherence) {
     try {
-      renderLease = await raceWithTimeout(ctx.cache.coherence.beginRender(), ctx.l2ReadTimeoutMs);
+      renderLease = await reserveRender(ctx, cacheKey, res, bgRevalidateKey !== null, isActive);
     } catch (error) {
       logger.warn('Response cache render admission unavailable; rendering without cache', error);
     }
+  }
+  let committed = false;
+  if (renderLease?.owner) {
+    const lease = renderLease;
+    if (slot && ctx.cache.coherence?.renew) {
+      slot.replaceAfter = performance.now() + ctx.coordinatedWaitMs + renderTtl(ctx, false);
+    }
+    const stop = keepReservation(ctx, cacheKey, lease, bgRevalidateKey !== null);
+    const release = () => {
+      stop?.();
+      if (!committed)
+        void ctx.cache.coherence
+          ?.release?.(cacheKey, lease)
+          .catch(error => logger.warn('Render reservation release failed', error));
+    };
+    if (!isActive()) {
+      release();
+      return;
+    }
+    const finish = () => {
+      res.removeListener('finish', finish);
+      res.removeListener('close', finish);
+      if (admission) void admission.then(release, release);
+      else release();
+    };
+    res.once('close', finish);
+    res.once('finish', finish);
   }
   if (!isActive()) return;
   if (ctx.cache.coherence && !renderLease) res.setHeader('X-Cache-Status', 'BYPASS');
@@ -1413,7 +1623,11 @@ async function runMissPath(
         if (!renderLease) return;
         admission = ctx.cache.coherence
           .commit(cacheKey, cached, renderLease)
-          .then(recordAdmission)
+          .then(stored => {
+            committed = stored;
+            if (!stored && slot) slot.retry = true;
+            recordAdmission(stored);
+          })
           .catch(error => {
             logger.warn(`Response cache admission failed for ${cacheKey}`, error);
           });
@@ -1641,7 +1855,9 @@ function replayEntry(
   const cachedPolicy = String(entry.headers['content-security-policy'] || '');
   const freshNonce = freshPolicy.match(/'nonce-([^']+)'/)?.[1];
   const oldNonce = cachedPolicy.match(/'nonce-([^']+)'/)?.[1];
-  const refreshNonce = !!(freshNonce && oldNonce && entry.contentType.includes('text/html'));
+  // Flight has no HTML nonce slots, but its policy must also be request-local.
+  const refreshPolicy = !!(freshNonce && oldNonce);
+  const refreshNonce = refreshPolicy && entry.contentType.includes('text/html');
   if (refreshNonce && oldNonce) {
     if (entry.nonceTemplate && entry.nonceTemplate.nonce !== oldNonce) {
       throw new Error('Cached nonce template does not match its security policy');
@@ -1650,10 +1866,6 @@ function replayEntry(
       throw new Error('Nonce-bound cached response is missing its template metadata');
     }
   }
-  const body =
-    refreshNonce && freshNonce && entry.nonceTemplate
-      ? instantiateCspNonceTemplate(entry.body, entry.nonceTemplate, freshNonce)
-      : entry.body;
   for (const [name, value] of Object.entries(entry.headers)) {
     const lower = name.toLowerCase();
     if (
@@ -1662,7 +1874,7 @@ function replayEntry(
       lower === 'x-cache-age' ||
       lower === 'x-cache-stale-reason' ||
       lower === 'content-length' ||
-      (lower === 'content-security-policy' && refreshNonce)
+      (lower === 'content-security-policy' && refreshPolicy)
     ) {
       continue;
     }
@@ -1680,7 +1892,14 @@ function replayEntry(
   if (status === 'STALE' && staleReason) {
     res.setHeader('X-Cache-Stale-Reason', staleReason);
   }
-  res.end(body);
+  const nonce = refreshNonce ? freshNonce : undefined;
+  const encoded = encodeCachedResponse(res, entry, nonce);
+  res.end(
+    encoded ??
+      (nonce && entry.nonceTemplate
+        ? instantiateCspNonceTemplate(entry.body, entry.nonceTemplate, nonce)
+        : entry.body)
+  );
 }
 
 /** 根据当前 ctx 状态推导 STALE 原因。同步、纯函数 —— 调一次就有答案。*/

@@ -22,6 +22,8 @@ export interface StaticCspManifest {
   files: StaticCspFile[];
 }
 export interface StaticCspIndex {
+  /** Immutable client files discovered during startup validation. */
+  assetPaths?: ReadonlySet<string>;
   legacy: boolean;
   ssgRoutes?: readonly string[];
   buildId: string;
@@ -57,11 +59,20 @@ export function applyStaticScriptPolicy(policy: string, hashes: readonly string[
   return [...directives, ["script-src 'self'", ...hashes].join(' ')].join(';');
 }
 
-async function readHtmlFiles(clientDir: string, parseScripts = false): Promise<StaticCspFile[]> {
+async function readHtmlFiles(
+  clientDir: string,
+  parseScripts = false,
+  assets?: { paths?: Set<string> }
+): Promise<StaticCspFile[]> {
   const files: StaticCspFile[] = [];
   async function walk(dir: string): Promise<void> {
     for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
       const absolute = path.join(dir, entry.name);
+      if (assets?.paths && !entry.isDirectory()) {
+        // Directories behind symlinks cannot be enumerated safely. Fall back to normal lookup.
+        if (entry.isSymbolicLink()) assets.paths = undefined;
+        else assets.paths.add('/' + path.relative(clientDir, absolute).split(path.sep).join('/'));
+      }
       if (entry.isDirectory()) await walk(absolute);
       else if (entry.isFile() && entry.name.toLowerCase().endsWith('.html')) {
         const bytes = await fs.readFile(absolute);
@@ -287,7 +298,8 @@ export async function loadStaticCspManifest(
   const deployed = await readDeploymentFiles(distDir);
   if (JSON.stringify(deployed) !== JSON.stringify(manifest.deploymentFiles))
     throw new Error('Static CSP manifest does not match the deployment build');
-  const actual = await readHtmlFiles(path.join(distDir, 'client'));
+  const assets = { paths: new Set<string>() };
+  const actual = await readHtmlFiles(path.join(distDir, 'client'), false, assets);
   if (
     actual.length !== manifest.files.length ||
     actual.some(
@@ -296,7 +308,9 @@ export async function loadStaticCspManifest(
     )
   )
     throw new Error('Static CSP manifest does not match deployed HTML files');
-  return indexManifest(manifest, false);
+  const index = indexManifest(manifest, false);
+  index.assetPaths = assets.paths;
+  return index;
 }
 
 function indexManifest(manifest: StaticCspManifest, legacy: boolean): StaticCspIndex {
