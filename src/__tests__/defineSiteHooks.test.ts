@@ -618,6 +618,38 @@ describe('defineSiteHooks: onError', () => {
     expect(cb).toHaveBeenCalledWith(err, expect.any(Request), { traceId: 't' });
   });
 
+  it('authenticates the original request details and reports invalid actions as warnings', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const send = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 202 }));
+    const sign = vi.fn((_body: string) => ({ 'x-test-signature': 'signed' }));
+    const hooks = applyRuntimeToServerHooks(
+      defineSiteHooks({ serverErrorHeaders: sign }),
+      runtime({
+        services: { telemetry: 'https://admin.example.com' },
+        telemetry: { app: 'test', errors: { endpoint: '/errors' } },
+      })
+    );
+    await hooks.onError(
+      new Error('Invalid action'),
+      new Request('https://site.test/', {
+        method: 'POST',
+        headers: { 'user-agent': 'Example', 'x-forwarded-for': '192.0.2.1' },
+      }),
+      { traceId: 'trace', responseStatus: 400, clientIp: '203.0.113.1' }
+    );
+    const init = send.mock.calls[0][1];
+    expect(sign).toHaveBeenCalledWith(init?.body);
+    expect(init?.headers).toMatchObject({ 'x-test-signature': 'signed' });
+    expect(JSON.parse(String(init?.body)).reports[0]).toMatchObject({
+      clientIp: '203.0.113.1',
+      userAgent: 'Example',
+      level: 'warning',
+      extra: { method: 'POST', responseStatus: 400, requestType: 'server-action' },
+    });
+  });
+
   it('runtime.telemetry.errors 上报服务端渲染错误且默认不带 query', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const fetchSpy = vi

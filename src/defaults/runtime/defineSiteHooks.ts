@@ -192,7 +192,16 @@ export interface SeoLocalEntry {
 
 export type SeoEntry = SeoStaticEntry | SeoRemoteEntry | SeoLocalEntry;
 
+interface ServerErrorContext {
+  traceId: string;
+  locale?: string;
+  responseStatus?: number;
+  clientIp?: string;
+}
+
 export interface SiteHooksConfig {
+  /** Server-only opt-in. Authenticate the serialized report before sending client details. */
+  serverErrorHeaders?: (body: string) => Record<string, string>;
   /** i18n 配置 */
   intl?: IntlConfig;
   /** SEO 路由表：path pattern（支持 `:param`）→ 静态 meta 或 remote loader */
@@ -201,11 +210,7 @@ export interface SiteHooksConfig {
    * 错误回调。平台默认会先执行 console + runtime.telemetry errors endpoint 上报；
    * 自定义 onError 作为业务补充回调追加执行，不会关闭平台默认上报。
    */
-  onError?: (
-    err: unknown,
-    req: Request,
-    ctx: { traceId: string; locale?: string }
-  ) => void | Promise<void>;
+  onError?: (err: unknown, req: Request, ctx: ServerErrorContext) => void | Promise<void>;
   /**
    * 请求级 ctx 扩展（除 engine 基线字段 + locale 之外的业务字段）。
    *
@@ -486,11 +491,7 @@ export interface ServerHooksOutput {
   loadIntl: (req: Request) => Promise<IntlPayload | null>;
   loadLanguageCatalog?: () => Promise<readonly LanguageCatalogEntry[]>;
   loadSeoMeta: (req: Request) => Promise<PageSeoMeta | null>;
-  onError: (
-    err: unknown,
-    req: Request,
-    ctx: { traceId: string; locale?: string }
-  ) => void | Promise<void>;
+  onError: (err: unknown, req: Request, ctx: ServerErrorContext) => void | Promise<void>;
   /** 注入 `<head>` 末尾的 raw HTML —— 详见 SiteHooksConfig.headExtras 注释 */
   headExtras?: (ctx: { nonce?: string }) => string | undefined;
   __configureRuntime?: (runtime: SiteRuntimeConfig) => ServerHooksOutput;
@@ -739,7 +740,7 @@ function createSiteHooks(config: SiteHooksConfig, runtime: SiteRuntimeConfig): S
   }
 
   // ─── onError ─────
-  const platformOnError = createPlatformOnError(runtime, runtimeCtx);
+  const platformOnError = createPlatformOnError(runtime, runtimeCtx, config.serverErrorHeaders);
   const onError: ServerHooksOutput['onError'] = async (err, req, ctx) => {
     platformOnError(err, req, ctx);
     if (config.onError) {
@@ -962,9 +963,10 @@ function normalizeAdminSeoFallbackEntries(
 
 function createPlatformOnError(
   runtime: SiteRuntimeConfig,
-  ctx: SiteRuntimeContext
+  ctx: SiteRuntimeContext,
+  serverErrorHeaders?: SiteHooksConfig['serverErrorHeaders']
 ): NonNullable<ServerHooksOutput['onError']> {
-  const reportServerError = createServerErrorEndpointReporter(runtime, ctx);
+  const reportServerError = createServerErrorEndpointReporter(runtime, ctx, serverErrorHeaders);
 
   return (err, req, errorCtx) => {
     console.error('[onError]', {
@@ -979,8 +981,9 @@ function createPlatformOnError(
 
 function createServerErrorEndpointReporter(
   runtime: SiteRuntimeConfig,
-  ctx: SiteRuntimeContext
-): ((err: unknown, req: Request, errorCtx: { traceId: string; locale?: string }) => void) | null {
+  ctx: SiteRuntimeContext,
+  serverErrorHeaders?: SiteHooksConfig['serverErrorHeaders']
+): ((err: unknown, req: Request, errorCtx: ServerErrorContext) => void) | null {
   const config = runtime.telemetry;
   if (config === false || !config || config.errors === false) return null;
 
@@ -1005,17 +1008,20 @@ function createServerErrorEndpointReporter(
       includeQueryString,
     });
 
+    if (serverErrorHeaders) {
+      report.clientIp = errorCtx.clientIp;
+      report.userAgent = req.headers.get('user-agent')?.slice(0, 768);
+    }
+    const body = JSON.stringify({ app, sentAt: Date.now(), reports: [report] });
     void fetch(endpoint, {
+      redirect: 'error',
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         accept: 'application/json',
+        ...serverErrorHeaders?.(body),
       },
-      body: JSON.stringify({
-        app,
-        sentAt: Date.now(),
-        reports: [report],
-      }),
+      body,
       signal: typeof AbortSignal !== 'undefined' ? AbortSignal.timeout(1000) : undefined,
     }).catch(() => {
       /* 服务端错误上报不能阻断渲染兜底；失败交给进程日志和外层 adapter */
@@ -1026,7 +1032,7 @@ function createServerErrorEndpointReporter(
 function normalizeServerErrorReport(
   err: unknown,
   req: Request,
-  ctx: { traceId: string; locale?: string },
+  ctx: ServerErrorContext,
   options: {
     id: string;
     release?: string;
@@ -1042,7 +1048,7 @@ function normalizeServerErrorReport(
   return {
     id: options.id,
     ts: Date.now(),
-    level: 'error',
+    level: ctx.responseStatus && ctx.responseStatus < 500 ? 'warning' : 'error',
     message,
     name,
     stack: error?.stack,
@@ -1056,6 +1062,13 @@ function normalizeServerErrorReport(
     },
     extra: {
       method: req.method,
+      responseStatus: ctx.responseStatus,
+      requestType:
+        req.method === 'POST'
+          ? 'server-action'
+          : url.split('?')[0].endsWith('_.rsc')
+            ? 'rsc'
+            : 'document',
       pathname: url.split('?')[0] || '/',
     },
     fingerprint: ['server-render', name, message.slice(0, 160)],

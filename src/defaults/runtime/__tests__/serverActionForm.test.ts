@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readServerActionForm } from '../serverActionForm';
+import { readServerActionForm, decodeActionForm, InvalidActionRequest } from '../serverActionForm';
 
 describe('server action form requests', () => {
   it('rejects an unsupported media type before attempting to read the body', async () => {
@@ -42,5 +42,37 @@ describe('server action form requests', () => {
     });
     controller.abort();
     await expect(readServerActionForm(request)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('action binding validation', () => {
+  it('rejects a malformed reference before invoking React', async () => {
+    const form = new FormData();
+    form.set('$ACTION_ID_module', '');
+    const decode = vi.fn();
+    await expect(decodeActionForm(form, decode)).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining('export name'),
+    });
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it('preserves valid bindings and propagates unrelated decoder failures', async () => {
+    const form = new FormData();
+    form.set('$ACTION_ID_module#save', '');
+    const save = () => 'saved';
+    expect(await decodeActionForm(form, async () => save)).toBe(save);
+    const failure = new Error('TinyAssertionError');
+    await expect(
+      decodeActionForm(form, async () => {
+        throw failure;
+      })
+    ).rejects.toBe(failure);
+    failure.stack = 'Error: TinyAssertionError\n at resolveServerReference (react)';
+    await expect(
+      decodeActionForm(form, async () => {
+        throw failure;
+      })
+    ).rejects.toBeInstanceOf(InvalidActionRequest);
   });
 });

@@ -6,6 +6,8 @@
  *   - 请求头 `x-rsc-action` 携带 Server Action ID
  *   - POST + x-rsc-action 代表调用 Server Action（响应为新 Flight 流）
  */
+import { InvalidActionRequest } from './serverActionForm';
+
 const URL_POSTFIX = '_.rsc';
 const HEADER_ACTION_ID = 'x-rsc-action';
 const HEADER_DEV_STYLE_GENERATION = 'x-isr-engine-dev-style-generation';
@@ -78,7 +80,7 @@ export function parseRenderRequest(request: Request): RenderRequest {
     url.pathname = url.pathname.slice(0, -URL_POSTFIX.length);
     const actionId = request.headers.get(HEADER_ACTION_ID) || undefined;
     if (isAction && !actionId) {
-      throw new Error('Missing x-rsc-action header for RSC action request');
+      throw new InvalidActionRequest('Missing x-rsc-action header for RSC action request');
     }
     return {
       isRsc: true,

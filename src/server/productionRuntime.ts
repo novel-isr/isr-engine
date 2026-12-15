@@ -284,6 +284,7 @@ export async function createProductionRuntime(
     const traceBrowserErrors = Boolean(runtime?.telemetry && runtime.telemetry.errors);
     app.use((req, res, next) => {
       const { data, needsAnonCookie } = createServerRequestContext(req);
+      data.clientIp = config.server.trustProxy === true ? req.socket.remoteAddress : req.ip;
       if (needsAnonCookie) applyAnonCookie(res, data.anonId, cookieDomain);
       if (
         traceBrowserErrors &&

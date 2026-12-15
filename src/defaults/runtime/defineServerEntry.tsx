@@ -54,7 +54,13 @@ import type { RuntimeConfig } from '../../types/ISRConfig';
 import { getRequestContext } from '../../context/RequestContext';
 import { markUncacheable } from '../../context/CacheTagContext';
 import { createRenderErrorHandler, isRenderCancellation } from './renderCancellation';
-import { actionMediaType, readServerActionForm } from './serverActionForm';
+import {
+  actionMediaType,
+  readServerActionForm,
+  decodeActionForm,
+  InvalidActionRequest,
+  validateActionReference,
+} from './serverActionForm';
 
 interface DefaultRscPayload {
   root: React.ReactNode;
@@ -196,6 +202,13 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
       };
       let ctx: C = { ...(requestStore ?? {}), ...engineCtx } as C;
 
+      async function reportFailure(error: unknown, responseStatus: number) {
+        try {
+          await hooks.onError?.(error, request, { ...ctx, responseStatus });
+        } catch {
+          // Observability must not change the HTTP response.
+        }
+      }
       try {
         request.signal.throwIfAborted();
         if (hooks.beforeRequest) {
@@ -258,6 +271,7 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
 
         const response = await runWithI18n(intl, () =>
           runRscPipeline(renderRequest, {
+            reportFailure,
             routeStatus: notFound ? 404 : undefined,
             intl,
             seoMeta,
@@ -285,13 +299,14 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
             headers: { vary: 'Accept-Language, Cookie', 'cache-control': 'no-store' },
           });
         }
-        if (hooks.onError) {
-          try {
-            await hooks.onError(err, request, ctx);
-          } catch {
-            /* hook 内部抛错不能影响兜底 */
-          }
+        if (err instanceof InvalidActionRequest) {
+          await reportFailure(err, err.status);
+          return new Response(err.message, {
+            status: err.status,
+            headers: { 'cache-control': 'no-store', 'x-trace-id': engineCtx.traceId },
+          });
         }
+        await reportFailure(err, 500);
         throw err;
       }
     },
@@ -299,6 +314,7 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
 }
 
 interface PipelineExtras {
+  reportFailure(error: unknown, responseStatus: number): Promise<void>;
   routeStatus?: 404;
   intl: IntlPayload | null | undefined;
   seoMeta: PageSeoMeta | null | undefined;
@@ -335,11 +351,12 @@ async function runRscPipeline(
 
   if (renderRequest.isAction) {
     if (renderRequest.actionId) {
+      validateActionReference(renderRequest.actionId);
       const body =
         actionMediaType(request) === 'multipart/form-data'
           ? await readServerActionForm(request)
           : await request.text();
-      if (body instanceof Response) return body;
+      if (body instanceof Response) throw new InvalidActionRequest(await body.text(), body.status);
       temporaryReferences = createTemporaryReferenceSet();
       const args = await decodeReply(body, { temporaryReferences });
       const action = await loadServerAction(renderRequest.actionId);
@@ -349,17 +366,19 @@ async function runRscPipeline(
       } catch (e) {
         returnValue = { ok: false, data: e };
         actionStatus = 500;
+        await extras.reportFailure(e, actionStatus);
       }
     } else {
       const formData = await readServerActionForm(request);
-      if (formData instanceof Response) return formData;
-      const decodedAction = await decodeAction(formData);
-      if (!decodedAction)
-        return new Response('Missing Server Action form binding', { status: 400 });
+      if (formData instanceof Response)
+        throw new InvalidActionRequest(await formData.text(), formData.status);
+      const decodedAction = await decodeActionForm(formData, decodeAction);
+      if (!decodedAction) throw new InvalidActionRequest('Missing Server Action form binding');
       try {
         const result = await decodedAction();
         formState = await decodeFormState(result, formData);
-      } catch {
+      } catch (error) {
+        await extras.reportFailure(error, 500);
         return new Response('Internal Server Error: server action failed', { status: 500 });
       }
     }
