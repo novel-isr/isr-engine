@@ -527,6 +527,16 @@ export interface ISRConfig {
      * Hop counts/true require an ingress that overwrites client forwarded headers.
      */
     trustProxy?: ProxyTrustPolicy;
+    /** Node production admission before body parsing, static serving and ISR cache lookup.
+     * Return undefined to continue. Authenticated content revalidation has its own route.
+     */
+    requestGuard?: (request: {
+      method: string;
+      pathname: string;
+      clientIp?: string;
+      userAgent?: string;
+      traceId: string;
+    }) => 403 | 405 | undefined | Promise<403 | 405 | undefined>;
     /** Engine ops, indexed static HTML reads and SEO admission. Page cache hits/APIs are separate. */
     requestLimits?: RequestLimitsConfig;
     /** Node origin 监听端口；缺省 3000。 */

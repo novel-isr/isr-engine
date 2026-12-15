@@ -268,7 +268,6 @@ export async function createProductionRuntime(
     app.use(createSecurityMiddleware(false, extraConnectSrc, config.server.frameOrigins));
     app.use(createCompressionMiddleware());
     mountContentRevalidationRoute(app, opsConfig);
-    app.use(createProductionJsonMiddleware());
     if (extraConnectSrc.length > 0) {
       logger.info(`🔒 CSP connect-src 加入：${extraConnectSrc.join(', ')}`);
     }
@@ -295,6 +294,28 @@ export async function createProductionRuntime(
       }
       requestContext.run(data, () => next());
     });
+
+    const guard = config.server.requestGuard;
+    if (guard) {
+      app.use(async (req, res, next) => {
+        const context = requestContext.getStore();
+        const requestId = context?.requestId ?? '';
+        const clientIp = context?.clientIp;
+        const traceId = /^[a-zA-Z0-9_-]{1,128}$/.test(requestId) ? requestId : crypto.randomUUID();
+        const decision = await guard({
+          method: req.method,
+          pathname: req.path,
+          clientIp: typeof clientIp === 'string' ? clientIp : undefined,
+          userAgent: req.get('user-agent')?.slice(0, 768),
+          traceId,
+        });
+        if (decision === undefined) return next();
+        res.set('X-Trace-Id', traceId).set('Cache-Control', 'no-store');
+        if (decision === 405) res.set('Allow', 'GET, HEAD');
+        res.sendStatus(decision);
+      });
+    }
+    app.use(createProductionJsonMiddleware());
 
     const seoCfg = resolveSeoConfig(config);
     const seo = SEOEngine.getInstance({ baseUrl: seoCfg.baseUrl });

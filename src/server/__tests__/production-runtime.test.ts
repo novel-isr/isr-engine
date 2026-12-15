@@ -175,8 +175,24 @@ it('programmatic production serves the built Fetch handler, preserves actions an
   await shutdownServer();
   await expect(fetch(ctx.url!)).rejects.toThrow();
   config.server.trustProxy = 'loopback';
+  config.server.requestGuard = ({ method, clientIp }) => {
+    if (clientIp !== '203.0.113.17') return undefined;
+    return method === 'POST' ? 405 : 403;
+  };
   config.routes = { '/prebuilt/index.html': 'ssr', '/prebuilt/': 'isr' };
   const trusted = await startAppServer(config, () => {});
+  const headers = { 'x-forwarded-for': '203.0.113.17', 'x-request-id': 'test-guard' };
+  const forbidden = await fetch(trusted.url + '/prebuilt', { headers });
+  expect(forbidden.status).toBe(403);
+  expect(forbidden.headers.get('cache-control')).toBe('no-store');
+  expect(forbidden.headers.get('x-trace-id')).toBe('test-guard');
+  const refused = await fetch(trusted.url + '/', {
+    headers: { ...headers, 'content-type': 'application/json' },
+    method: 'POST',
+    body: '{',
+  });
+  expect(refused.status).toBe(405);
+  expect(refused.headers.get('allow')).toBe('GET, HEAD');
   expect(trusted.requestHandler.get('trust proxy')).toBe('loopback');
   for (const [alias, mode] of [
     ['/prebuilt/index.html', 'ssr'],
