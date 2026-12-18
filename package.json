@@ -158,7 +158,7 @@
     "happy-dom": "^21.0.4",
     "husky": "^9.1.7",
     "ioredis-mock": "^9.0.0",
-    "miniflare": "4.20260730.0",
+    "miniflare": "5.20261208.1",
     "prettier": "^3.10.1",
     "puppeteer-core": "26.0.0",
     "react": "19.3.1",
