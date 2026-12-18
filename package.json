@@ -128,7 +128,7 @@
   "peerDependencies": {
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "vite": "8.4.2"
+    "vite": "8.4.3"
   },
   "optionalDependencies": {
     "ioredis": "^5.11.1"
@@ -160,7 +160,7 @@
     "ioredis-mock": "^9.0.0",
     "miniflare": "4.20260730.0",
     "prettier": "^3.10.1",
-    "puppeteer-core": "26.0.0",
+    "puppeteer-core": "26.1.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "rimraf": "^6.1.4",
@@ -168,7 +168,7 @@
     "semantic-release": "25.0.9",
     "tsc-alias": "^1.9.10",
     "undici": "8.14.1",
-    "vite": "8.4.2",
+    "vite": "8.4.3",
     "vitest": "^4.1.12"
   },
   "pnpm": {
