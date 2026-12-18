@@ -177,3 +177,35 @@ describe('createCachedFetcher', () => {
     await expect(load(0)).rejects.toThrow('boom');
   });
 });
+
+it('limits distinct keys after coalescing and never caches overload fallbacks', async () => {
+  const { createOriginLimiter } = await import('../../../utils/originLimiter');
+  const originLimiter = createOriginLimiter({ maxActive: 1, maxQueued: 1 });
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => {
+    finish = resolve;
+  });
+  const calls: string[] = [];
+  const degraded = vi.fn();
+  const load = createCachedFetcher<string, string>({
+    key: key => key,
+    originLimiter,
+    fetch: async key => {
+      calls.push(key);
+      await gate;
+      return key;
+    },
+    fallback: (_key, error) => (error as Error).name,
+    onDegraded: degraded,
+  });
+  const first = load('a');
+  const same = load('a');
+  const second = load('b');
+  expect(await load('c')).toBe('OriginBusyError');
+  expect(degraded).toHaveBeenCalledTimes(1);
+  expect(calls).toEqual(['a']);
+  finish();
+  expect(await Promise.all([first, same, second])).toEqual(['a', 'a', 'b']);
+  expect(await load('c')).toBe('c');
+  expect(calls).toEqual(['a', 'b', 'c']);
+});

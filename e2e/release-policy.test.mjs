@@ -81,3 +81,15 @@ test('all runnable apps use the audited workspace lockfile', async () => {
     await assert.rejects(access(resolve(app, 'pnpm-lock.yaml')), { code: 'ENOENT' });
   }
 });
+
+test('quick start matches the pinned toolchain and exposes the workload check', async () => {
+  const docs = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  assert.ok(docs.includes('Node.js **' + pkg.engines.node + '**'));
+  for (const name of ['react', 'react-dom']) {
+    assert.ok(docs.includes(name + '@' + pkg.peerDependencies[name]));
+  }
+  assert.ok(docs.includes("require('isr-engine/package.json').peerDependencies.vite"));
+  assert.ok(docs.includes('isr-engine doctor'));
+  assert.equal(pkg.scripts['bench:soak'], 'node bench/soak.mjs');
+  await access(new URL('../bench/soak.mjs', import.meta.url));
+});

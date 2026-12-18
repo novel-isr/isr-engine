@@ -21,7 +21,13 @@ import { SEOEngine } from '@/engine/seo/SEOEngine';
 import { resolveSeoConfig, resolveSitemapLastModified } from '@/engine/seo/resolveSeoConfig';
 import { resolveExposureQueue, type ExposureQueueInstance } from '@/experiments/ExposureQueue';
 import { resolveManifestLoader, type ManifestLoaderInstance } from '@/experiments/ManifestLoader';
-import { sendPrometheusMetrics } from '@/metrics/PromMetrics';
+import { createRenderQueue, type RenderLimits } from './renderAdmission';
+import {
+  renderActive,
+  renderWaiting,
+  renderRejections,
+  sendPrometheusMetrics,
+} from '@/metrics/PromMetrics';
 import { createABVariantMiddleware } from '@/middlewares/ABVariantMiddleware';
 import { createLocaleRedirectMiddleware } from '@/middlewares/LocaleRedirect';
 import { resolveI18nConfig } from '@/runtime/i18n';
@@ -589,15 +595,19 @@ export async function createProductionRuntime(
     const { renderError500Html } = await import('@/defaults/runtime/error500-template');
     app.all(
       /.*/,
-      createProductionRequestHandler(rscHandler, (err, _req, res) => {
-        logger.error('[Server]', '请求处理异常', err);
-        if (!res.headersSent) {
-          const traceId = getTraceId();
-          res.status(500).type('text/html; charset=utf-8').send(renderError500Html(traceId));
-        } else {
-          res.destroy();
-        }
-      })
+      createProductionRequestHandler(
+        rscHandler,
+        (err, _req, res) => {
+          logger.error('[Server]', '请求处理异常', err);
+          if (!res.headersSent) {
+            const traceId = getTraceId();
+            res.status(500).type('text/html; charset=utf-8').send(renderError500Html(traceId));
+          } else {
+            res.destroy();
+          }
+        },
+        config.server.renderLimits
+      )
     );
 
     return { app, close };
@@ -626,88 +636,39 @@ export function createProductionJsonMiddleware(): express.RequestHandler {
 /** Own cancellation until the outgoing response finishes, not IncomingMessage.close. */
 export function createProductionRequestHandler(
   handler: (request: Request) => Promise<Response>,
-  onError: (error: unknown, req: express.Request, res: express.Response) => void
+  onError: (error: unknown, req: express.Request, res: express.Response) => void,
+  limits?: RenderLimits
 ): express.RequestHandler {
-  // Static-file misses used to yield to I/O before SSR. Without that yield a burst
-  // of renders can monopolize the loop while earlier responses wait to flush.
-  // Batch starts only, never wait on a render to finish. Each await resumes in
-  // the caller's own request context. Bound the local backlog under overload.
-  const burstLimit = 16;
-  let available = burstLimit;
-  // Fixed-size FIFO. A full ring hands its oldest slot to the event loop
-  // first. A cancelled waiter resolves immediately and costs no start budget.
-  type Waiter = () => void;
-  const ring: (Waiter | undefined)[] = new Array(512);
-  let head = 0;
-  let depth = 0;
-  function admitOldest() {
-    while (depth) {
-      const waiter = ring[head];
-      ring[head] = undefined;
-      head = (head + 1) % ring.length;
-      depth--;
-      if (waiter) {
-        waiter();
-        return;
-      }
-    }
-  }
-  function drainStarts() {
-    if (!depth) {
-      available = burstLimit;
-      return;
-    }
-    setImmediate(drainStarts);
-    for (let i = 0; i < burstLimit && depth; i++) admitOldest();
-  }
+  const renders = createRenderQueue(limits);
   return async (req, res) => {
     if (req.aborted || res.destroyed) return;
-    let activeRender: AbortController | undefined;
-    let index = -1;
-    let waiting: Waiter | undefined;
-    let cancelled = false;
-    const cleanup = () => {
-      activeRender = undefined;
-      req.removeListener('aborted', onAborted);
-      res.removeListener('close', onClose);
-      res.removeListener('finish', cleanup);
-    };
-    const onAborted = () => {
-      cancelled = true;
-      if (waiting && ring[index] === waiting) {
-        ring[index] = undefined;
-        waiting();
-      }
-      activeRender?.abort(new DOMException('Client disconnected', 'AbortError'));
-      cleanup();
-    };
+    const controller = new AbortController();
+    const onAborted = () => controller.abort(new DOMException('Client disconnected', 'AbortError'));
     const onClose = () => {
       if (!res.writableFinished) onAborted();
-      else cleanup();
     };
     req.once('aborted', onAborted);
     res.once('close', onClose);
-    res.once('finish', cleanup);
-    if (req.method === 'GET' && res.getHeader('X-Resolved-Mode') === 'ssr') {
-      if (available === burstLimit) setImmediate(drainStarts);
-      if (available > 0) available--;
-      else {
-        if (depth === ring.length) admitOldest();
-        index = (head + depth++) % ring.length;
-        await new Promise<void>(resume => {
-          waiting = resume;
-          ring[index] = resume;
-        });
-        waiting = undefined;
-        if (cancelled || req.aborted || res.destroyed || res.writableFinished) {
-          cleanup();
-          return;
-        }
-      }
-    }
-    const controller = new AbortController();
-    activeRender = controller;
+    let admitted = false;
     try {
+      // Only actual renders get here. Cache hits, static files and ops stay independent.
+      const ticket = renders.acquire(controller.signal);
+      if (typeof ticket !== 'string') renderWaiting.inc();
+      const result = typeof ticket === 'string' ? ticket : await ticket;
+      if (typeof ticket !== 'string') renderWaiting.dec();
+      admitted = result === 'admitted';
+      if (admitted) renderActive.inc();
+      if (controller.signal.aborted || req.aborted || res.destroyed || res.writableFinished) return;
+      if (!admitted) {
+        renderRejections.inc({ reason: result });
+        res.statusCode = 503;
+        res.setHeader('Retry-After', '1');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('X-ISR-Overload', result);
+        res.end('Render capacity exhausted');
+        return;
+      }
       const response = await handler(nodeToWebRequest(req, controller.signal));
       if (controller.signal.aborted) {
         // Upstream cleanup is cooperative: a stalled cancel hook must not retain
@@ -721,7 +682,12 @@ export function createProductionRequestHandler(
     } catch (error) {
       if (!controller.signal.aborted) onError(error, req, res);
     } finally {
-      if (controller.signal.aborted || res.writableFinished) cleanup();
+      req.removeListener('aborted', onAborted);
+      res.removeListener('close', onClose);
+      if (admitted) {
+        renderActive.dec();
+        renders.release();
+      }
     }
   };
 }

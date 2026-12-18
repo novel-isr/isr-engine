@@ -1,3 +1,4 @@
+import { createOriginLimiter } from '../../utils/originLimiter';
 /**
  * createCachedFetcher —— 通用 TTL + 并发去重数据加载器
  *
@@ -55,6 +56,8 @@ class TinyLRU<K, V> {
 }
 
 export interface CachedFetcherOptions<TArg, TValue> {
+  /** Share across loaders if they use the same backend. Runs only on cache misses and refreshes. */
+  originLimiter?: ReturnType<typeof createOriginLimiter>;
   /** 从入参生成缓存 key */
   key: (arg: TArg) => string;
   /** 实际加载逻辑（network / fs / dynamic import 都可） */
@@ -89,6 +92,7 @@ export type CachedFetcher<TArg, TValue> = (arg: TArg) => Promise<TValue>;
 export function createCachedFetcher<TArg, TValue>(
   opts: CachedFetcherOptions<TArg, TValue>
 ): CachedFetcher<TArg, TValue> & { invalidate(matches?: (arg: TArg) => boolean): void } {
+  const limit = opts.originLimiter ?? createOriginLimiter();
   const ttl = opts.ttl ?? 60_000;
   const max = opts.max ?? 500;
   const staleIfErrorMs = opts.staleIfErrorMs ?? 0;
@@ -106,9 +110,11 @@ export function createCachedFetcher<TArg, TValue>(
   ): Promise<LoadResult<TValue>> {
     try {
       let degraded = false;
-      const value = await opts.fetch(flight.arg, () => {
-        degraded = true;
-      });
+      const value = await limit(() =>
+        opts.fetch(flight.arg, () => {
+          degraded = true;
+        })
+      );
       if (!degraded && inflight.get(key) === flight) {
         cache.set(key, { arg: flight.arg, value, expiresAt: Date.now() + ttl });
       }

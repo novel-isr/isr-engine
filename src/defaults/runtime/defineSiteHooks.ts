@@ -1218,3 +1218,5 @@ function expandDottedRecord(flat: Record<string, unknown>): Record<string, unkno
   }
   return out;
 }
+
+export { createOriginLimiter, OriginBusyError } from '../../utils/originLimiter';

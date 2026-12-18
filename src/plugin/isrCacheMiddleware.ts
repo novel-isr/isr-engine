@@ -1,5 +1,13 @@
-import { encodeCachedResponse } from '../server/compressedReplay';
-import { compileCspNonceTemplate, instantiateCspNonceTemplate } from '../security/cspNonceTemplate';
+import { replayEntry, captureAndStore } from './responseTransport';
+import {
+  hasSetCookie,
+  stripBootstrapAnonCookie,
+  parseCacheDirectives,
+  hasPrivateRequest,
+  hasPrivateResponse,
+} from './cachePolicy';
+import type { I18nConfig } from '@/runtime/i18n';
+import { compileCspNonceTemplate } from '../security/cspNonceTemplate';
 import type { CacheRenderLease } from '../cache/ResponseCacheBackend';
 /**
  * ISR 缓存中间件插件 —— engine 的差异化核心能力
@@ -38,7 +46,6 @@ import type { CacheRenderLease } from '../cache/ResponseCacheBackend';
 
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { isUint8Array } from 'node:util/types';
 import { selectRouteRule } from '../engine/RenderMode';
 import { assertCacheDuration, resolveCacheDurations } from '../utils/cacheDuration';
 import { LRUCache } from 'lru-cache';
@@ -83,16 +90,9 @@ import { stripRscClientReferenceCacheSuffix } from './devAssetRequestMiddleware'
 import { createAutoCacheStore } from '@/cache/createAutoCacheStore';
 import { RedisInvalidationBus } from '@/cache/RedisInvalidationBus';
 import { hasRuntimeRedisConnection, resolveRuntimeRedisConfig } from '@/config/resolveRuntimeRedis';
-import { getCookieHeader, readCookie, parseCookieHeader } from '@/utils/cookie';
-import { ANON_COOKIE_NAME } from '@/context/createServerRequestContext';
+import { readCookie } from '@/utils/cookie';
 import { getRequestContext } from '@/context/RequestContext';
 import { fnv1a32Base36 } from '@/utils/hash';
-import { parseLocale, type I18nConfig } from '@/runtime/i18n';
-import {
-  isSupportedLocalePreference,
-  LOCALE_PREFERENCE_COOKIE_NAME,
-} from '@/runtime/localePreference';
-
 const logger = Logger.getInstance();
 
 /** 单条缓存条目 —— 与 IsrCacheStore 对齐 */
@@ -1843,65 +1843,6 @@ function replayCachedEntry(
   }
 }
 
-function replayEntry(
-  res: ServerResponse,
-  entry: CachedEntry,
-  cacheKey: string,
-  status: 'HIT' | 'STALE',
-  staleReason?: StaleReason
-): void {
-  res.statusCode = entry.statusCode;
-  const freshPolicy = String(res.getHeader('content-security-policy') || '');
-  const cachedPolicy = String(entry.headers['content-security-policy'] || '');
-  const freshNonce = freshPolicy.match(/'nonce-([^']+)'/)?.[1];
-  const oldNonce = cachedPolicy.match(/'nonce-([^']+)'/)?.[1];
-  // Flight has no HTML nonce slots, but its policy must also be request-local.
-  const refreshPolicy = !!(freshNonce && oldNonce);
-  const refreshNonce = refreshPolicy && entry.contentType.includes('text/html');
-  if (refreshNonce && oldNonce) {
-    if (entry.nonceTemplate && entry.nonceTemplate.nonce !== oldNonce) {
-      throw new Error('Cached nonce template does not match its security policy');
-    }
-    if (!entry.nonceTemplate && entry.body.includes(Buffer.from(oldNonce, 'ascii'))) {
-      throw new Error('Nonce-bound cached response is missing its template metadata');
-    }
-  }
-  for (const [name, value] of Object.entries(entry.headers)) {
-    const lower = name.toLowerCase();
-    if (
-      lower === 'x-cache-status' ||
-      lower === 'x-cache-key' ||
-      lower === 'x-cache-age' ||
-      lower === 'x-cache-stale-reason' ||
-      lower === 'content-length' ||
-      (lower === 'content-security-policy' && refreshPolicy)
-    ) {
-      continue;
-    }
-    try {
-      if (lower === 'server-timing')
-        res.appendHeader(name, typeof value === 'number' ? String(value) : value);
-      else res.setHeader(name, value);
-    } catch {
-      // 某些头只能在写之前设置；失败忽略
-    }
-  }
-  res.setHeader('X-Cache-Status', status);
-  res.setHeader('X-Cache-Key', cacheKey);
-  res.setHeader('X-Cache-Age', String(Math.floor((Date.now() - entry.storedAt) / 1000)));
-  if (status === 'STALE' && staleReason) {
-    res.setHeader('X-Cache-Stale-Reason', staleReason);
-  }
-  const nonce = refreshNonce ? freshNonce : undefined;
-  const encoded = encodeCachedResponse(res, entry, nonce);
-  res.end(
-    encoded ??
-      (nonce && entry.nonceTemplate
-        ? instantiateCspNonceTemplate(entry.body, entry.nonceTemplate, nonce)
-        : entry.body)
-  );
-}
-
 /** 根据当前 ctx 状态推导 STALE 原因。同步、纯函数 —— 调一次就有答案。*/
 function deriveStaleReason(cacheKey: string, ctx: HandleContext, now: number): StaleReason {
   if (ctx.revalidating.has(cacheKey)) return 'swr-bg-pending';
@@ -1910,121 +1851,6 @@ function deriveStaleReason(cacheKey: string, ctx: HandleContext, now: number): S
     return 'swr-bg-failed-recent';
   }
   return 'swr-fresh';
-}
-
-interface Captured {
-  body: Buffer;
-  statusCode: number;
-  headers: Record<string, string | number | string[]>;
-  /** 累计字节超过 maxBytes 时为 true —— 调用方应跳过入缓存。已写到 client 的字节不受影响。*/
-  overflow: boolean;
-}
-
-/**
- * 监听 res.write/end 累积响应字节，结束时通过 onFinish 回调出 body + 头给入缓存逻辑。
- *
- * 内存保护：累计 size 超过 `maxBytes` 立刻**丢弃 chunks 数组并标记 overflow**，
- * 此后写入的字节仍正常推送到 client（不影响响应），但不再驻留。这样：
- *   - 慢 client + 巨型响应不会让 Node 堆持续膨胀
- *   - 并发 MISS 多份巨响应不会叠加 OOM
- *
- * `maxBytes <= 0` 时禁用上限（保留旧行为）。
- */
-function captureAndStore(
-  res: ServerResponse,
-  maxBytes: number,
-  cacheKey: string,
-  onFinish: (captured: Captured) => void
-): void {
-  let chunks: Buffer[] | null = [];
-  let totalBytes = 0;
-  let overflow = false;
-  let captureEnded = false;
-  const originalWrite = res.write.bind(res);
-  const originalEnd = res.end.bind(res);
-
-  const ingest = (chunk: unknown, encoding: unknown): void => {
-    if (!chunk || overflow) return;
-    let buf: Buffer;
-    if (typeof chunk === 'string') {
-      buf = Buffer.from(
-        chunk,
-        typeof encoding === 'string' ? (encoding as BufferEncoding) : undefined
-      );
-    } else if (isUint8Array(chunk)) {
-      buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    } else {
-      return;
-    }
-    totalBytes += buf.length;
-    if (maxBytes > 0 && totalBytes > maxBytes) {
-      overflow = true;
-      chunks = null; // 释放已累积的字节给 GC
-      logger.info(
-        `⏭️  ISR cache skip ${cacheKey} —— 响应大小 ${totalBytes}B 超过 maxCachedBodyBytes=${maxBytes}B（不入缓存，但响应正常发往 client）`
-      );
-      return;
-    }
-    // overflow=false 路径：chunks 必非 null（chunks=null 仅发生在 overflow=true 分支）
-    if (chunks) chunks.push(buf);
-  };
-
-  res.write = function patchedWrite(...args: unknown[]): boolean {
-    if (!captureEnded && !res.destroyed && !res.writableEnded) ingest(args[0], args[1]);
-    return (originalWrite as (...a: unknown[]) => boolean)(...args);
-  } as typeof res.write;
-
-  res.end = function patchedEnd(...args: unknown[]): ServerResponse {
-    const shouldCapture = !captureEnded && !res.destroyed && !res.writableEnded;
-    if (shouldCapture) {
-      ingest(args[0], args[1]);
-      // Compression can still be flushing after the application has ended the response.
-      captureEnded = true;
-    }
-    // Preserve Node's complete argument list, including end(callback) and end().
-    const response = (originalEnd as (...a: unknown[]) => ServerResponse)(...args);
-    if (!shouldCapture || res.destroyed) return response;
-    try {
-      // 由于 cache 中间件在 compression 之后挂载，res.write 拦截到的 chunk 是 *压缩前*
-      // 的原始字节，但 res.getHeaders() 此时已经包含了 compression 添加的 content-encoding /
-      // content-length。直接保存这两个头会导致 replay 时 "原始字节 + 压缩头" 的不匹配
-      // （浏览器报 ERR_CONTENT_DECODING_FAILED）。
-      // 这里在 store 时就剥离这两项，让 replay 时下游 compression 中间件根据当前请求的
-      // Accept-Encoding 重新协商压缩。
-      const headers = { ...(res.getHeaders() as Record<string, string | number | string[]>) };
-      delete headers['content-encoding'];
-      delete headers['Content-Encoding'];
-      delete headers['content-length'];
-      delete headers['Content-Length'];
-      // Browser navigation traces belong to the live request, never the cached response.
-      const timings = headers['server-timing'];
-      if (timings !== undefined) {
-        const metrics = (Array.isArray(timings) ? timings : [String(timings)])
-          .map(value =>
-            value.replace(/(?:^|,\s*)isrtrace;desc="[0-9a-z-]+"(?=,|$)/gi, '').replace(/^,\s*/, '')
-          )
-          .filter(Boolean);
-        if (metrics.length) headers['server-timing'] = metrics;
-        else delete headers['server-timing'];
-      }
-
-      // overflow=false 路径上 chunks 必非 null —— 用 ?? [] 让类型系统能证明
-      const safeChunks = chunks ?? [];
-      onFinish({
-        body: overflow
-          ? Buffer.alloc(0)
-          : safeChunks.length === 1
-            ? safeChunks[0]
-            : Buffer.concat(safeChunks),
-        statusCode: res.statusCode,
-        headers,
-        overflow,
-      });
-    } catch (err) {
-      logger.warn('ISR cache 存储回调异常:', err);
-    }
-    return response;
-  } as typeof res.end;
 }
 
 // ── 工具函数 ──
@@ -2150,43 +1976,6 @@ function extractVariantDigest(req: IncomingMessage, cookieName: string): string 
   return value ? fnv1a32Base36(value) : null;
 }
 
-function hasSetCookie(headers: Record<string, string | number | string[]>): boolean {
-  const sc = headers['set-cookie'] ?? headers['Set-Cookie'];
-  if (!sc) return false;
-  if (Array.isArray(sc)) return sc.length > 0;
-  return String(sc).length > 0;
-}
-
-/**
- * 从已捕获的响应 headers 里**就地**剥掉 bootstrap anon Set-Cookie。
- *
- * 只剥 `anon=...` 那一条；其余 Set-Cookie（业务真正的 session / CSRF token）原样保留，
- * 后续 hasSetCookie 检查会照常把整个响应拒之于缓存外。
- *
- * 实现细节：
- *   - Set-Cookie 在 Node http 里可能是 string 或 string[]，要兼容两种形态
- *   - 大小写两个 key（'set-cookie' / 'Set-Cookie'）都要处理
- *   - 剥完只剩一条时降级为 string；剥光后整个 key 删掉
- */
-function stripBootstrapAnonCookie(headers: Record<string, string | number | string[]>): void {
-  const anonPrefix = `${ANON_COOKIE_NAME}=`;
-  const isAnonCookie = (raw: string): boolean => raw.startsWith(anonPrefix);
-
-  for (const key of ['set-cookie', 'Set-Cookie']) {
-    const raw = headers[key];
-    if (raw === undefined) continue;
-
-    if (Array.isArray(raw)) {
-      const kept = raw.filter(v => !isAnonCookie(String(v)));
-      if (kept.length === 0) delete headers[key];
-      else if (kept.length === 1) headers[key] = kept[0];
-      else headers[key] = kept;
-    } else if (typeof raw === 'string' && isAnonCookie(raw)) {
-      delete headers[key];
-    }
-  }
-}
-
 /**
  * 带超时的异步读：超时返回 undefined（按 cache miss 处理），不抛错。
  * 原始 promise 的后续 resolve/reject 不会再影响流程。
@@ -2229,80 +2018,6 @@ function raceWithTimeout<T>(
       }
     );
   });
-}
-
-/** Split directive lists only outside quoted strings (RFC 9111 section 5.2). */
-function parseCacheDirectives(
-  header: string | string[] | undefined
-): Map<string, (string | undefined)[]> {
-  const directives = new Map<string, (string | undefined)[]>();
-  const input = Array.isArray(header) ? header.join(',') : header || '';
-  let start = 0;
-  let quoted = false;
-  let escaped = false;
-  for (let i = 0; i <= input.length; i++) {
-    const char = input[i];
-    // EOF must flush even an unterminated quoted value ending in an escape.
-    if (i < input.length) {
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (quoted && char === '\\') {
-        escaped = true;
-        continue;
-      }
-      if (char === '"') quoted = !quoted;
-    }
-    if (i !== input.length && (char !== ',' || quoted)) continue;
-    const part = input.slice(start, i).trim();
-    start = i + 1;
-    const match = part.match(/^([!#$%&'*+.^_`|~0-9a-z-]+)(?:\s*=\s*(.*))?$/i);
-    if (!match) continue;
-    const name = match[1].toLowerCase();
-    let value = match[2];
-    if (value?.startsWith('"') && value.endsWith('"')) {
-      value = value.slice(1, -1).replace(/\\(.)/g, '$1');
-    }
-    const values = directives.get(name) || [];
-    values.push(value);
-    directives.set(name, values);
-  }
-  return directives;
-}
-
-function hasPrivateRequest(
-  req: IncomingMessage,
-  variantCookieName: string,
-  i18n: I18nConfig | undefined,
-  logicalPath: string
-): boolean {
-  if (req.headers.authorization || req.headers.range) return true;
-  const cookies = parseCookieHeader(getCookieHeader(req));
-  const ignoreLocalePreference =
-    i18n &&
-    isSupportedLocalePreference(cookies[LOCALE_PREFERENCE_COOKIE_NAME], i18n) &&
-    parseLocale(logicalPath, i18n).hasPrefix &&
-    // The request adapter normalizes dot segments and backslashes before rendering.
-    URL.parse(`http://localhost${logicalPath}`)?.pathname === logicalPath;
-  return Object.keys(cookies).some(
-    name =>
-      name !== ANON_COOKIE_NAME &&
-      name !== variantCookieName &&
-      !(name === LOCALE_PREFERENCE_COOKIE_NAME && ignoreLocalePreference)
-  );
-}
-
-function hasPrivateResponse(headers: Record<string, string | number | string[]>): boolean {
-  const control = String(headers['cache-control'] || '').toLowerCase();
-  if (/(?:^|,)\s*(?:private|no-store|no-cache)(?:\s*(?:=|,|$))/.test(control)) return true;
-  if (/(?:^|,)\s*(?:s-maxage|max-age)\s*=\s*"?0"?(?:\s*(?:,|$))/.test(control)) return true;
-  const vary = String(headers.vary || '')
-    .toLowerCase()
-    .split(',')
-    .map(v => v.trim())
-    .filter(Boolean);
-  return vary.some(name => name !== 'accept-encoding');
 }
 
 function refreshHeaders(req: IncomingMessage, ctx: HandleContext): Record<string, string> {

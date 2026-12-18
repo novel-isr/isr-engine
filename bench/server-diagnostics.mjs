@@ -1,7 +1,7 @@
 // CI-only preload. Observe the Node HTTP boundary without changing engine code,
 // request handling, timeouts, or benchmark acceptance criteria.
 import { subscribe } from 'node:diagnostics_channel';
-import { writeFileSync } from 'node:fs';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import {
   constants,
   createHistogram,
@@ -121,6 +121,13 @@ if (output) {
       memory: process.memoryUsage(),
       stalled,
     });
+    if (process.env.BENCH_SAMPLE_LOG) {
+      const { elapsed_ms, memory, event_loop_delay_max_ms } = samples.at(-1);
+      appendFileSync(
+        process.env.BENCH_SAMPLE_LOG,
+        JSON.stringify({ elapsed_ms, memory, event_loop_delay_max_ms }) + '\n'
+      );
+    }
     if (samples.length > 600) samples.shift();
   }, 1000);
   interval.unref();

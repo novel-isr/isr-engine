@@ -7,9 +7,10 @@
  *   /books/:id  Book (ISR)       exercises dynamic params + tag-based invalidation
  *   /api/health Health (SSR)     exercises uncached path
  *
- * Inline data only (no remote fetch) so bench measures engine middleware,
+ * /report uses a local CMS fixture. Other routes use inline data to measure engine middleware,
  * not network jitter.
  */
+import { Catalog } from './Catalog';
 import { cacheTag } from 'isr-engine/rsc';
 
 export interface AppProps {
@@ -67,6 +68,31 @@ function HealthPage() {
   );
 }
 
+async function Report() {
+  const port = Number(process.env.BENCH_CMS_PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Missing bench CMS');
+  const response = await fetch('http://127.0.0.1:' + port + '/content', {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error('CMS failed');
+  const { messages, articles } = (await response.json()) as {
+    messages: Record<string, string>;
+    articles: Array<{ title: string; summary: string }>;
+  };
+  return (
+    <main>
+      <h1>Bench report</h1>
+      <Catalog messages={messages} />
+      {articles.map(article => (
+        <article key={article.title}>
+          <h2>{article.title}</h2>
+          <p>{article.summary}</p>
+        </article>
+      ))}
+    </main>
+  );
+}
+
 function NotFound() {
   return (
     <main>
@@ -77,6 +103,7 @@ function NotFound() {
 
 export function App({ url }: AppProps) {
   const path = url.pathname.replace(/\/+$/, '') || '/';
+  if (path === '/report') return <Report />;
   if (path === '/') return <Home />;
   if (path === '/about') return <About />;
   if (path === '/api/health') return <HealthPage />;

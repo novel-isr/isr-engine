@@ -36,6 +36,7 @@ const config: ISRConfig = {
     telemetry: false,
   },
   routes: {
+    '/report': 'ssr',
     '/': { mode: 'isr', ttl: 60, staleWhileRevalidate: 300 },
     '/about': { mode: 'ssg', ttl: undefined, staleWhileRevalidate: undefined },
     '/books/:id': { mode: 'isr', ttl: 120, staleWhileRevalidate: 600 },
@@ -51,6 +52,9 @@ const config: ISRConfig = {
   },
   revalidate: 60,
   server: {
+    ...(process.env.BENCH_RENDER_ACTIVE
+      ? { renderLimits: { maxActive: Number(process.env.BENCH_RENDER_ACTIVE) } }
+      : {}),
     port: Number(process.env.PORT ?? 3000),
     host: process.env.HOST ?? '127.0.0.1',
     strictPort: true,

@@ -122,6 +122,7 @@ try {
     await assert.rejects(access(path.join(app, 'node_modules', name)), { code: 'ENOENT' });
   }
   assert.equal(run(pnpm, ['exec', 'isr-engine', '--version'], app, true).trim(), pack.version);
+  run(pnpm, ['exec', 'isr-engine', 'doctor'], app);
   run(pnpm, ['exec', 'tsc', '--noEmit'], app);
   run(pnpm, ['run', 'build'], app);
   // Launch the real build from a deployment path that needs file URL encoding.

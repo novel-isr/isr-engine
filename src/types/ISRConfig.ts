@@ -521,6 +521,8 @@ export interface ISRConfig {
   revalidate: number;
 
   server: {
+    /** Per-process production render admission after the response cache. */
+    renderLimits?: import('../server/renderAdmission').RenderLimits;
     /** Exact HTTPS origins that may be embedded in frames. Defaults to same-origin frames only. */
     frameOrigins?: readonly string[];
     /**

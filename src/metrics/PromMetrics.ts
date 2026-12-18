@@ -17,6 +17,25 @@ collectDefaultMetrics({ register: promRegistry, prefix: 'isr_' });
 
 // ─── 业务指标（与 isr-engine 概念一致）───
 
+export const renderActive = new Gauge({
+  name: 'isr_render_active',
+  help: 'Admitted production renders including streaming responses',
+  registers: [promRegistry],
+});
+
+export const renderWaiting = new Gauge({
+  name: 'isr_render_waiting',
+  help: 'Production requests waiting for render capacity',
+  registers: [promRegistry],
+});
+
+export const renderRejections = new Counter({
+  name: 'isr_render_rejections_total',
+  help: 'Render requests refused before starting work',
+  labelNames: ['reason'] as const,
+  registers: [promRegistry],
+});
+
 export const httpRequestsTotal = new Counter({
   name: 'isr_http_requests_total',
   help: 'Total ISR HTTP requests',

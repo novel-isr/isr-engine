@@ -9,6 +9,7 @@
 import { Command } from 'commander';
 import pkg from '../../package.json';
 
+import { inspectRuntime } from './doctor';
 import { startDevServer } from './dev';
 import { startProductionServer } from './start';
 import { startFallbackProxy } from './fallback';
@@ -27,6 +28,32 @@ program
   // Existing launchers may append positional arguments after the server flags.
   .allowExcessArguments(true)
   .version(pkg.version);
+
+program
+  .command('doctor')
+  .description('核对当前项目的 Node.js 和依赖版本')
+  .action(() => {
+    const rows = inspectRuntime(process.cwd());
+    for (const row of rows) {
+      console.log(
+        row.ok ? 'OK' : 'FAIL',
+        row.name,
+        row.current ?? '无法读取',
+        '要求',
+        row.required
+      );
+    }
+    if (rows.some(row => !row.ok)) {
+      process.exitCode = 1;
+      for (const row of rows.filter(item => !item.ok)) {
+        if (row.name === 'node') console.error('请切换至 Node.js ' + row.required);
+        else
+          console.error(
+            'pnpm add -E ' + (row.name === 'vite' ? '-D ' : '') + row.name + '@' + row.required
+          );
+      }
+    }
+  });
 
 /**
  * dev 命令 - 开发服务器

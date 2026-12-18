@@ -164,6 +164,12 @@ jobs:
             node bench/compare.mjs "bench-baseline-$scenario.json" "bench-current-$scenario.json"
           done
 
+      - name: Check CMS-backed HTML and Flight responses
+        env:
+          SOAK_SECONDS: '12'
+          SOAK_CONNECTIONS: '100'
+        run: node bench/soak.mjs
+
       - name: Upload measured evidence (including failures)
         if: always()
         uses: actions/upload-artifact@v7
@@ -173,4 +179,5 @@ jobs:
             bench-baseline-*.json
             bench-current-*.json
             bench-*.log
+            test-results/soak/
           retention-days: 30

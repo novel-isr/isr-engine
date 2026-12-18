@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import express from 'express';
+import { renderActive, renderWaiting, renderRejections } from '../../metrics/PromMetrics';
 import { request } from 'node:http';
 import {
   nodeToWebRequest,
@@ -327,7 +328,8 @@ it.each([48, 320, 1200])(
       (error, _req, res) => {
         if (error !== stop) failures.push(error);
         res.emit('close');
-      }
+      },
+      { maxQueued: size }
     );
     const peers = Array.from({ length: size }, (_, i) => {
       const req = new IncomingMessage(new Socket()) as express.Request;
@@ -351,7 +353,7 @@ it.each([48, 320, 1200])(
   }
 );
 
-it('charges no AbortController or render slot to a queued disconnect', async () => {
+it('charges no render slot to a queued disconnect', async () => {
   const { IncomingMessage, ServerResponse } = await import('node:http');
   const { Socket } = await import('node:net');
   const starts: string[] = [];
@@ -377,4 +379,93 @@ it('charges no AbortController or render slot to a queued disconnect', async () 
   await Promise.all(jobs);
   expect(afterFirstTurn.slice(-4)).toEqual(['/64', '/65', '/66', '/67']);
   expect(starts).toHaveLength(20);
+});
+
+it('holds the slot through streaming and rejects excess work without caching it', async () => {
+  const app = express();
+  const started: string[] = [];
+  let finish!: () => void;
+  app.use(
+    createProductionRequestHandler(
+      async request => {
+        const path = new URL(request.url).pathname;
+        started.push(path);
+        if (path !== '/stream') return new Response('next');
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('first'));
+              finish = () => controller.close();
+            },
+          })
+        );
+      },
+      error => {
+        throw error;
+      },
+      { maxActive: 1, maxQueued: 0 }
+    )
+  );
+  await serve(app, async url => {
+    const stream = await fetch(url + '/stream');
+    try {
+      const refused = await fetch(url + '/other');
+      expect(refused.status).toBe(503);
+      expect(refused.headers.get('retry-after')).toBe('1');
+      expect(refused.headers.get('cache-control')).toContain('no-store');
+      expect(refused.headers.get('x-isr-overload')).toBe('full');
+      expect(started).toEqual(['/stream']);
+      expect((await renderActive.get()).values[0]?.value).toBe(1);
+    } finally {
+      finish();
+    }
+    expect(await stream.text()).toBe('first');
+    expect(await (await fetch(url + '/retry')).text()).toBe('next');
+  });
+});
+
+it('expires a queued cold render without entering the handler', async () => {
+  const app = express();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  let notify!: () => void;
+  const started = new Promise<void>(resolve => {
+    notify = resolve;
+  });
+  let calls = 0;
+  app.use(
+    createProductionRequestHandler(
+      async () => {
+        calls++;
+        notify();
+        await gate;
+        return new Response('ok');
+      },
+      error => {
+        throw error;
+      },
+      { maxActive: 1, maxQueued: 1, maxWaitMs: 25 }
+    )
+  );
+  await serve(app, async url => {
+    const first = fetch(url);
+    await started;
+    try {
+      const refused = await fetch(url + '/different');
+      expect(refused.status).toBe(503);
+      expect(refused.headers.get('x-isr-overload')).toBe('timeout');
+      expect((await renderWaiting.get()).values[0]?.value).toBe(0);
+      expect(
+        (await renderRejections.get()).values.some(
+          row => row.labels.reason === 'timeout' && row.value > 0
+        )
+      ).toBe(true);
+    } finally {
+      release();
+    }
+    await first;
+    expect(calls).toBe(1);
+  });
 });

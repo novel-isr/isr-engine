@@ -9,6 +9,8 @@ isr-engine 是基于 Vite 和 React Server Components 的增量静态再生（IS
 - Vite 版本与引擎的 `peerDependencies.vite` 保持一致。引擎内置 `@vitejs/plugin-rsc` 及其 Flight 运行时。
 - React 与 React DOM 使用正式版 **19.3.1**。引擎管理 HTML 流传输依赖。
 
+安装或升级后，在应用目录运行 `pnpm exec isr-engine doctor` 核对当前 Node.js、React、React DOM 和 Vite。版本不匹配时命令返回非零退出码并列出调整建议。
+
 在应用目录安装引擎和应用直接使用的 React、Vite：
 
 ```bash
@@ -123,7 +125,8 @@ TTL 与 SWR 单位为秒。`routes` 控制渲染策略；页面路由可使用 `
 
 动态路由匹配成功，但可确认对应资源不存在时，可在页面的 `seo({ markNotFound })` 中调用 `markNotFound()`。引擎返回 HTTP 404，页面组件渲染该路由的缺失状态。
 
-- 生产服务收到突发 SSR GET 请求时，前 16 个直接进入渲染，其余按事件循环每轮最多 8 个分批启动，给已完成的响应留出发送时间。等待队列最多保留 256 个请求，超出后直接处理。这个策略只调度渲染开始时间，不限制并发数。
+- 生产渲染默认允许 96 个活跃请求、1,024 个等待请求，等待超过 5 秒或队满时返回 503。缓存命中和静态文件不占用名额。可通过 `server.renderLimits` 调整并发、等待和 RSS 预算。
+- `createCachedFetcher` 在同键请求合并后限制并发，可传入共享的 `originLimiter`。详见[性能测量与过载处理](docs/performance.md)。
 - 已有 HTML 和 Flight 快照命中后，压缩中间件可在进程内复用编码结果。每个中间件实例最多缓存 256 个结果、合计 8 MiB 压缩数据，并行准备最多 2 个。页面重新生成后使用新快照，压缩结果不会写入 Redis。
 - 带 CSP nonce 的 HTML 仅在 gzip 下复用静态片段，每次请求独立写入 nonce。体积增量上限取 512 字节与常规 gzip 体积的 5% 中较大的值，超出时继续流式压缩。Brotli 只复用不含动态 nonce 的响应。SSR 和首次渲染仍采用流式输出。
 - 对带构建清单的部署，启动时索引静态文件。新增无扩展名或 `.rsc` 的静态文件需要重启实例才能识别。普通 JS、CSS 和图片仍按请求查找，便于滚动部署时兼容不同版本的资源。

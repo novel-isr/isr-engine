@@ -1,3 +1,4 @@
+import { createOriginLimiter } from '../../utils/originLimiter';
 import { trimTrailingSlashes } from '../../utils/trimTrailingSlashes';
 
 export class MetadataHttpError extends Error {
@@ -15,20 +16,26 @@ export function resolveMetadataUrl(
   return base ? `${trimTrailingSlashes(base)}/${endpoint.replace(/^\/+/, '')}` : null;
 }
 
+// Shared across the metadata endpoints in this runtime, including direct SEO reads.
+const limitMetadata = createOriginLimiter();
+
 export async function requestMetadataJson(
   url: string,
   timeoutMs: number | null = 1200
 ): Promise<unknown> {
-  const response =
-    timeoutMs === null
-      ? await fetch(url)
-      : await fetch(url, {
-          headers: { Accept: 'application/json' },
-          signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
-        });
-  if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined);
-    throw new MetadataHttpError(response.status);
-  }
-  return response.status === 204 ? null : response.json();
+  const signal = timeoutMs !== null && timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  return limitMetadata(async () => {
+    const response =
+      timeoutMs === null
+        ? await fetch(url)
+        : await fetch(url, {
+            headers: { Accept: 'application/json' },
+            signal,
+          });
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new MetadataHttpError(response.status);
+    }
+    return response.status === 204 ? null : response.json();
+  }, signal);
 }

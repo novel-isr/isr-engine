@@ -223,3 +223,5 @@ export {
   type ABVariantOptions,
   type ExperimentConfig,
 } from './middlewares/ABVariantMiddleware';
+
+export { createOriginLimiter, OriginBusyError } from './utils/originLimiter';

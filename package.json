@@ -89,6 +89,7 @@
     "type-check": "tsc --noEmit && tsc -p src/defaults/tsconfig.json",
     "test": "vitest run",
     "test:e2e": "pnpm run build && pnpm --dir e2e/production run build && node --test e2e/dev-css-lifecycle/transport.test.mjs && vitest run --config vitest.e2e.config.ts",
+    "bench:soak": "node bench/soak.mjs",
     "bench": "node bench/runner.mjs",
     "check": "pnpm run type-check && pnpm run lint && pnpm run test",
     "audit:security": "pnpm audit --registry=https://registry.npmjs.org --audit-level=low",
