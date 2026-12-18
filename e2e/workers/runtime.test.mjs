@@ -55,38 +55,56 @@ test('public adapters in workerd', async () => {
   const background = deferred();
   const backgroundDone = deferred();
   let arrivals = 0;
+  async function handleHost(request) {
+    switch (new URL(request.url).pathname) {
+      case '/before-gate':
+        if (++arrivals === 2) overlap.resolve();
+        await overlap.promise;
+        break;
+      case '/stream-gate':
+        await stream.promise;
+        break;
+      case '/background-gate':
+        await background.promise;
+        break;
+      case '/background-done':
+        backgroundDone.resolve();
+        break;
+      default:
+        throw new Error(`Unexpected host request: ${request.url}`);
+    }
+    return new Response('ok');
+  }
+
   const runtime = new Miniflare({
-    modules: true,
-    script,
-    compatibilityDate: '2026-07-30',
-    compatibilityFlags: [],
     cf: false,
-    outboundService() {
-      throw new Error('Unexpected outbound network request');
-    },
-    bindings: { MARKER: 'workerd-binding' },
-    serviceBindings: {
-      async HOST(request) {
-        switch (new URL(request.url).pathname) {
-          case '/before-gate':
-            if (++arrivals === 2) overlap.resolve();
-            await overlap.promise;
-            break;
-          case '/stream-gate':
-            await stream.promise;
-            break;
-          case '/background-gate':
-            await background.promise;
-            break;
-          case '/background-done':
-            backgroundDone.resolve();
-            break;
-          default:
-            throw new Error(`Unexpected host request: ${request.url}`);
-        }
-        return new Response('ok');
+    workers: [
+      {
+        config: {
+          name: 'adapter-contract',
+          compatibilityDate: '2026-07-30',
+          compatibilityFlags: [],
+          manifest: {
+            mainModule: 'worker.js',
+            modulesRoot: root,
+            modules: { 'worker.js': { type: 'esm', contents: script } },
+          },
+          env: {
+            MARKER: { type: 'text', value: 'workerd-binding' },
+            HOST: { type: 'fetcher', handler: handleHost },
+          },
+          exports: {},
+        },
+        dev: {
+          outboundService: {
+            type: 'fetcher',
+            handler() {
+              throw new Error('Unexpected outbound network request');
+            },
+          },
+        },
       },
-    },
+    ],
   });
 
   try {
