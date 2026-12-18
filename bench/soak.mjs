@@ -110,6 +110,8 @@ try {
       p95: r.latency.p95,
       p99: r.latency.p99,
       errors: r.errors,
+      timeouts: r.timeouts,
+      requestErrors: r.diagnostics.request_errors.slice(0, 3),
       non2xx: r.non2xx,
       mismatches: r.mismatches,
     };

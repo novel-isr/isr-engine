@@ -4,7 +4,7 @@ import { encodeCachedResponse } from '../server/compressedReplay';
 import { instantiateCspNonceTemplate } from '../security/cspNonceTemplate';
 import { Logger } from '../logger/Logger';
 import type { IsrCachedEntry as CachedEntry } from './isrCacheStore';
-import type { StaleReason } from './isrCacheMiddleware';
+import type { StaleReason } from './cacheContracts';
 
 const logger = Logger.getInstance();
 

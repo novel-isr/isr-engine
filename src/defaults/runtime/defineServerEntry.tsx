@@ -67,7 +67,7 @@ import {
   validateActionReference,
 } from './serverActionForm';
 
-import { encodeFlightIntl, type FlightIntl } from './flight-intl';
+import { encodeFlightIntl, flightSnapshot, type FlightIntl } from './flight-intl';
 
 interface DefaultRscPayload {
   root: React.ReactNode;
@@ -241,42 +241,51 @@ export function defineServerEntry<C extends ServerCtx = ServerCtx>(
         }
 
         const renderRequest = parseRenderRequest(request);
-        const localeConfig =
-          routeI18n ?? (intl?.locale && { locales: [intl.locale], defaultLocale: intl.locale });
-        const localized = localeConfig
-          ? parseLocale(renderRequest.url.pathname, localeConfig)
-          : undefined;
+        let seoMeta: PageSeoMeta | null = null;
+        let notFound = false;
+        const pageRoutes = hasPageRoutes();
+        if (pageRoutes || hooks.loadSeoMeta) {
+          const localeConfig =
+            routeI18n ?? (intl?.locale && { locales: [intl.locale], defaultLocale: intl.locale });
+          const localized = localeConfig
+            ? parseLocale(renderRequest.url.pathname, localeConfig)
+            : undefined;
 
-        // Hook-only apps need no second URL, route lookup or Promise.all.
-        // Keep route SEO isolated from the URL handed to the component tree.
-        const { seoMeta, notFound } = await runWithI18n(intl, async () => {
-          let merged: PageSeoMeta | null;
-          let notFound = false;
-          if (hasPageRoutes()) {
-            const url = new URL(renderRequest.url);
-            if (localized?.hasPrefix) url.pathname = localized.pathname;
-            const routeResolver = (Reflect.get(appRoutes, 'routes') ??
-              Reflect.get(appRoutes, 'default')) as ResolveRoute | undefined;
-            const [page, hookSeoMeta] = await Promise.all([
-              resolvePageRoute(url, routeResolver),
-              hooks.loadSeoMeta?.(request, ctx),
-            ]);
-            notFound = page.notFound;
-            merged = mergePageSeoMeta(page.seoMeta, hookSeoMeta);
-          } else {
-            merged = (await hooks.loadSeoMeta?.(request, ctx)) ?? null;
-          }
-          const canonical = merged?.canonical;
-          const seoMeta =
-            localized?.hasPrefix && canonical?.startsWith('/') && !canonical.startsWith('//')
-              ? {
-                  ...merged,
-                  canonical:
-                    canonical === '/' ? `/${localized.locale}` : `/${localized.locale}${canonical}`,
-                }
-              : merged;
-          return { seoMeta, notFound };
-        });
+          // Hook-only apps need no second URL, route lookup or Promise.all.
+          // Keep route SEO isolated from the URL handed to the component tree.
+          const resolved = await runWithI18n(intl, async () => {
+            let merged: PageSeoMeta | null;
+            let notFound = false;
+            if (pageRoutes) {
+              const url = new URL(renderRequest.url);
+              if (localized?.hasPrefix) url.pathname = localized.pathname;
+              const routeResolver = (Reflect.get(appRoutes, 'routes') ??
+                Reflect.get(appRoutes, 'default')) as ResolveRoute | undefined;
+              const [page, hookSeoMeta] = await Promise.all([
+                resolvePageRoute(url, routeResolver),
+                hooks.loadSeoMeta?.(request, ctx),
+              ]);
+              notFound = page.notFound;
+              merged = mergePageSeoMeta(page.seoMeta, hookSeoMeta);
+            } else {
+              merged = (await hooks.loadSeoMeta?.(request, ctx)) ?? null;
+            }
+            const canonical = merged?.canonical;
+            const seoMeta =
+              localized?.hasPrefix && canonical?.startsWith('/') && !canonical.startsWith('//')
+                ? {
+                    ...merged,
+                    canonical:
+                      canonical === '/'
+                        ? `/${localized.locale}`
+                        : `/${localized.locale}${canonical}`,
+                  }
+                : merged;
+            return { seoMeta, notFound };
+          });
+          seoMeta = resolved.seoMeta;
+          notFound = resolved.notFound;
+        }
         if (seoMeta) (ctx as ServerCtx).seoMeta = seoMeta;
 
         // headExtras hook 容错：抛错不应阻塞 SSR（业务侧返回值类型 unknown 时安全降级）。
@@ -457,6 +466,8 @@ async function runRscPipeline(
 
   const ssrResult = await ssrEntry.renderHTML(rscStream, {
     formState,
+    // Reuse the request's immutable snapshot only for the default compact codec.
+    compactMessages: flightSnapshot(extras.intl, rscPayload.intl),
     nonce: cspNonce,
     debugNojs: renderRequest.url.searchParams.has('__nojs'),
     forceCsrShell: renderRequest.url.searchParams.has('__csr-shell'),

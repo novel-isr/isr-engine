@@ -73,3 +73,18 @@ it('delivers a script before the next Flight frame is ready', async () => {
   expect(new TextDecoder().decode((await reader.read()).value)).toContain('second');
   expect((await reader.read()).done).toBe(true);
 });
+
+it('quotes large UTF-8 rows without changing controls, BOM, Unicode or nonce attributes', async () => {
+  const row =
+    '\uFEFF' +
+    Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).join('') +
+    '日語 français 中文 \u0080 \u00ff 🌏 </SCRIPT>\n'.repeat(3000);
+  const data = text.encode('xx' + row + 'yy');
+  const html = await new Response(
+    inlineReadyFlight(stream(), stream(data.subarray(2, -2)), 'ñ"<>')
+  ).text();
+  expect(html.startsWith('<script nonce="ñ&quot;&lt;>">')).toBe(true);
+  const arg = html.slice(html.indexOf('.push(') + 6, html.indexOf(')</script>'));
+  expect(arg).not.toContain('<');
+  expect(JSON.parse(arg)).toEqual(row);
+});

@@ -17,7 +17,7 @@ import type { ReactFormState } from 'react-dom/client';
 import { renderToReadableStream } from 'react-dom/server.edge';
 import { inlineReadyFlight } from './runtime/inline-flight';
 import { injectRSCPayload } from 'rsc-html-stream/server';
-import { decodeFlightIntl, type FlightIntl } from './runtime/flight-intl';
+import { decodeFlightIntl, type FlightIntl, type FlightSnapshot } from './runtime/flight-intl';
 import { setClientI18n } from '../runtime/i18n-store';
 import { HydrationShell } from './runtime/hydration-shell';
 import { createRenderErrorHandler, isRenderCancellation } from './runtime/renderCancellation';
@@ -138,6 +138,8 @@ const CSR_SHELL_STYLES = `
 `;
 
 export interface RenderHtmlOptions {
+  /** Same request, same immutable dictionary as the compact Flight payload. */
+  compactMessages?: FlightSnapshot;
   formState?: ReactFormState;
   nonce?: string;
   signal?: AbortSignal;
@@ -168,12 +170,13 @@ export async function renderHTML(
       ? ([rscStream, undefined] as const)
       : rscStream.tee();
 
+  let snapshot = options.compactMessages;
   let payload: Promise<DefaultRscPayload> | undefined;
 
   function SsrRoot() {
     payload ??= createFromReadableStream<DefaultRscPayload>(rscStream1);
     const data = React.use(payload);
-    setClientI18n(decodeFlightIntl(data.intl));
+    setClientI18n(decodeFlightIntl(data.intl, snapshot));
     return data.root;
   }
 
@@ -188,6 +191,14 @@ export async function renderHTML(
   let csrShellFallback = false;
   let ready = false;
   const onError = createRenderErrorHandler(signal);
+
+  // React can retain the root component via the render lifetime signal.
+  // Keep the decoder alive for Suspense retries only, not for the lifetime
+  // of the request. The independent inline branch still owns its bytes.
+  function releasePayload() {
+    payload = undefined;
+    snapshot = undefined;
+  }
 
   try {
     if (options.forceCsrShell) throw new Error('forceCsrShell debug flag');
@@ -204,17 +215,14 @@ export async function renderHTML(
       }
     );
     htmlStream = rendered;
-    if (rscStream2) {
-      // Observe an already-settled render without waiting for slow Suspense boundaries.
-      void rendered.allReady.then(
-        () => {
-          ready = true;
-        },
-        () => undefined
-      );
-      await Promise.resolve();
-    }
+    void rendered.allReady.then(() => {
+      releasePayload();
+      ready = true;
+    }, releasePayload);
+    // Don't block the shell on unresolved Suspense boundaries.
+    if (rscStream2) await Promise.resolve();
   } catch (err) {
+    releasePayload();
     if (isRenderCancellation(signal, err)) throw err;
     // FallbackChain 末端 csr-shell：SSR 渲染抛异常 → 不出 5xx 白屏，
     // 改返回最小壳 HTML + self.__NO_HYDRATE=1，让浏览器走 createRoot 自救

@@ -70,3 +70,17 @@ it('snapshots translations once at load time without freezing caller-owned data'
   });
   expect((await normal.loadIntl(request))!.messages).toBe(original);
 });
+
+it('reuses only the matching compact server dictionary and keeps metadata request-local', async () => {
+  const { flightSnapshot } = await import('../flight-intl');
+  const source = { locale: 'ja', messages };
+  const wire = encodeFlightIntl(source);
+  const snapshot = flightSnapshot(source, wire);
+  expect(snapshot).toBeDefined();
+  expect(decodeFlightIntl(wire, snapshot)?.messages).toBe(messages);
+  const next = { locale: 'fr', messages: Object.freeze({ updated: text }) };
+  const updated = encodeFlightIntl(next);
+  expect(flightSnapshot(next, wire)).toBeUndefined();
+  expect(decodeFlightIntl(updated, snapshot)).toEqual(next);
+  expect(decodeFlightIntl(wire)).toEqual(source);
+});

@@ -9,9 +9,20 @@ isr-engine 是基于 Vite 和 React Server Components 的增量静态再生（IS
 - Vite 版本与引擎的 `peerDependencies.vite` 保持一致。引擎内置 `@vitejs/plugin-rsc` 及其 Flight 运行时。
 - React 与 React DOM 使用正式版 **19.3.1**。引擎管理 HTML 流传输依赖。
 
-安装或升级后，在应用目录运行 `pnpm exec isr-engine doctor` 核对当前 Node.js、React、React DOM 和 Vite。版本不匹配时命令返回非零退出码并列出调整建议。
+使用 pnpm 时，在已有 package.json 的应用目录里运行以下命令即可预览或写入配套版本。
 
-在应用目录安装引擎和应用直接使用的 React、Vite：
+```bash
+pnpm dlx isr-engine@latest align
+pnpm dlx isr-engine@latest align --write
+pnpm install
+pnpm exec isr-engine doctor
+```
+
+`align` 读取所调用 CLI 自带的引擎和 peerDependencies 版本。它保留原有依赖分组，新增 Vite 放入 devDependencies。遇到 workspace、catalog、文件引用或重复声明时会停止并提示。默认只预览，`--write` 只修改 package.json。Node.js 版本仍由应用管理。固定目标版本时将两处 `@latest` 换成相同的版本号。
+
+`doctor` 检查当前安装的 Node.js、React、React DOM 和 Vite，版本不符时返回非零退出码，适合在 CI 安装后运行。
+
+使用 npm 时，在应用目录安装引擎和应用直接使用的 React、Vite：
 
 ```bash
 npm install --save-exact isr-engine react@19.3.1 react-dom@19.3.1

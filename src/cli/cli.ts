@@ -9,6 +9,7 @@
 import { Command } from 'commander';
 import pkg from '../../package.json';
 
+import { alignDependencies } from './align';
 import { inspectRuntime } from './doctor';
 import { startDevServer } from './dev';
 import { startProductionServer } from './start';
@@ -28,6 +29,27 @@ program
   // Existing launchers may append positional arguments after the server flags.
   .allowExcessArguments(true)
   .version(pkg.version);
+
+program
+  .command('align')
+  .description('预览当前引擎所需的应用依赖版本')
+  .option('--write', '将配套版本写入当前应用的 package.json')
+  .action(({ write }: { write?: boolean }) => {
+    try {
+      const changes = alignDependencies(process.cwd(), write);
+      console.log('Node.js ' + pkg.engines.node);
+      if (!changes.length) return console.log('依赖声明已对齐');
+      console.log(changes.join('\n'));
+      console.log(
+        write
+          ? '已写入 package.json。请运行项目的安装命令，再执行 isr-engine doctor。'
+          : '仅预览。添加 --write 可写入 package.json。'
+      );
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : '无法读取或写入 package.json');
+      process.exitCode = 1;
+    }
+  });
 
 program
   .command('doctor')

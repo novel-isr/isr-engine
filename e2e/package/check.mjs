@@ -123,6 +123,21 @@ try {
   }
   assert.equal(run(pnpm, ['exec', 'isr-engine', '--version'], app, true).trim(), pack.version);
   run(pnpm, ['exec', 'isr-engine', 'doctor'], app);
+  const fresh = path.join(temporary, 'new consumer');
+  await mkdir(fresh);
+  const freshManifest = path.join(fresh, 'package.json');
+  await writeFile(freshManifest, '{}');
+  const command = [
+    process.execPath,
+    path.join(app, 'node_modules', pack.name, engine.bin['isr-engine']),
+  ];
+  run(command, ['align'], fresh, true);
+  assert.equal(await readFile(freshManifest, 'utf8'), '{}');
+  run(command, ['align', '--write'], fresh, true);
+  assert.deepEqual(JSON.parse(await readFile(freshManifest, 'utf8')), {
+    dependencies: { 'isr-engine': pack.version, ...react },
+    devDependencies: { vite },
+  });
   run(pnpm, ['exec', 'tsc', '--noEmit'], app);
   run(pnpm, ['run', 'build'], app);
   // Launch the real build from a deployment path that needs file URL encoding.

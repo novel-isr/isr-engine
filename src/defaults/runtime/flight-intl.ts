@@ -70,9 +70,29 @@ export function encodeFlightIntl(intl: IntlPayload): FlightIntl {
   return json ? { ...intl, messages: json } : intl;
 }
 
+export interface FlightSnapshot {
+  json: string;
+  messages: Dictionary;
+}
+
+export function flightSnapshot(
+  intl: IntlPayload | null | undefined,
+  wire: FlightIntl | null | undefined
+): FlightSnapshot | undefined {
+  if (!intl || typeof wire?.messages !== 'string') return;
+  const messages = intl.messages;
+  if (encoded.get(messages) !== wire.messages) return;
+  return { json: wire.messages, messages };
+}
+
 export function decodeFlightIntl(
-  intl: FlightIntl | null | undefined
+  intl: FlightIntl | null | undefined,
+  snapshot?: FlightSnapshot
 ): IntlPayload | null | undefined {
   if (!intl || typeof intl.messages !== 'string') return intl as IntlPayload | null | undefined;
-  return { ...intl, messages: JSON.parse(intl.messages) as IntlPayload['messages'] };
+  const messages =
+    snapshot?.json === intl.messages
+      ? snapshot.messages
+      : (JSON.parse(intl.messages) as Dictionary);
+  return { ...intl, messages };
 }

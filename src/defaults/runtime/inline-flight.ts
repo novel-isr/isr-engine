@@ -1,19 +1,22 @@
+import { isUtf8 } from 'node:buffer';
 const encode = new TextEncoder();
-const decode = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const endTags = '</body></html>';
 const trailer = encode.encode(endTags);
 
 // Each inline script is self-contained. Split multibyte characters and opaque
 // binary rows travel as bytes, never as replacement characters.
 function script(frame: Uint8Array, prefix: string, last: boolean) {
-  let data: string;
-  try {
-    data = JSON.stringify(decode.decode(frame)).replace(/</g, '\\u003c');
-  } catch {
-    const base64 = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength).toString('base64');
-    data = `Uint8Array.from(atob("${base64}"),c=>c.charCodeAt(0))`;
+  const bytes = Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
+  const suffix = last ? ')</script></body></html>' : ')</script>';
+  if (!isUtf8(bytes)) {
+    const data = 'Uint8Array.from(atob("' + bytes.toString('base64') + '"),c=>c.charCodeAt(0))';
+    return Buffer.from(prefix + data + suffix, 'latin1');
   }
-  return Buffer.from(prefix + data + ')</script>' + (last ? endTags : ''));
+  // Only ASCII bytes need escaping. Keep UTF-8 bytes in a one-byte string
+  // through JSON quoting, then write them verbatim without transcoding.
+  let quoted = JSON.stringify(bytes.toString('latin1'));
+  if (quoted.includes('<')) quoted = quoted.replaceAll('<', '\\u003c');
+  return Buffer.from(prefix + quoted + suffix, 'latin1');
 }
 
 /**
@@ -29,7 +32,9 @@ export function inlineReadyFlight(
   const attr = nonce
     ? ' nonce="' + nonce.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '"'
     : '';
-  const prefix = '<script' + attr + '>(self.__FLIGHT_DATA||=[]).push(';
+  const prefix = Buffer.from('<script' + attr + '>(self.__FLIGHT_DATA||=[]).push(').toString(
+    'latin1'
+  );
   const document = html.getReader();
   const payload = flight.getReader();
   // The last queued read resolves closed before our await resumes. Never wait
