@@ -40,6 +40,8 @@ on:
       - 'bench/**'
       - '.github/workflows/bench.yml'
       - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'package.json'
 
 permissions:
   contents: read
@@ -94,8 +96,13 @@ jobs:
           rsync -a --delete bench/app/src/ .bench-baseline/bench/app/src/
           cp bench/app/{vite.config.ts,ssr.config.ts} .bench-baseline/bench/app/
           (cd .bench-baseline && pnpm install --frozen-lockfile && pnpm run build)
-          (cd bench/app && pnpm install --ignore-workspace --frozen-lockfile && pnpm run type-check && pnpm run build)
-          (cd .bench-baseline/bench/app && pnpm install --ignore-workspace --frozen-lockfile && pnpm run type-check && pnpm run build)
+          # A pre-workspace baseline must keep its original independent lockfile.
+          if test -f .bench-baseline/bench/app/pnpm-lock.yaml; then
+            (cd .bench-baseline/bench/app && pnpm install --ignore-workspace --frozen-lockfile)
+          fi
+          for app in bench/app .bench-baseline/bench/app; do
+            (cd "$app" && pnpm run type-check && pnpm run build)
+          done
 
       - name: Measure both revisions back to back for each scenario
         env:

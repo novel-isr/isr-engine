@@ -1,2 +1,4 @@
 packages:
   - 'e2e/*'
+  - 'bench/app'
+  - 'examples/hello-world'

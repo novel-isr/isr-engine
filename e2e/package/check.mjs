@@ -85,8 +85,11 @@ try {
   const manifestPath = path.join(app, 'package.json');
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   const { vite, ...react } = engine.peerDependencies;
-  Object.assign(manifest.dependencies, react, { 'isr-engine': `file:../${pack.filename}` });
-  manifest.devDependencies.vite = vite;
+  for (const [name, version] of Object.entries(react)) {
+    assert.equal(manifest.dependencies[name], version, `example must use ${name} ${version}`);
+  }
+  assert.equal(manifest.devDependencies.vite, vite, 'example must use the published Vite peer');
+  manifest.dependencies['isr-engine'] = `file:../${pack.filename}`;
   await writeFile(manifestPath, JSON.stringify(manifest));
   await copyFile(
     new URL('./consumer-types.ts', import.meta.url),

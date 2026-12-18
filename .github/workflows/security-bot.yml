@@ -19,24 +19,20 @@ concurrency:
 
 jobs:
   audit:
-    name: Dependency audit (${{ matrix.directory }})
+    name: Dependency audit (workspace)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        directory: ['.', bench/app]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-toolchain
-      - name: Audit the independent lockfile without installing packages
-        working-directory: ${{ matrix.directory }}
-        run: pnpm --ignore-workspace audit --registry=https://registry.npmjs.org --audit-level=low --json > "$RUNNER_TEMP/dependency-audit.json"
+      - name: Audit all workspace importers and preserve the report
+        run: pnpm --silent run audit:security --json | tee "$RUNNER_TEMP/dependency-audit.json"
+        shell: bash
       - name: Preserve audit evidence including failures
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: dependency-audit-${{ strategy.job-index }}-${{ github.run_attempt }}
+          name: dependency-audit-workspace-${{ github.run_attempt }}
           path: ${{ runner.temp }}/dependency-audit.json
           if-no-files-found: error
           retention-days: 30

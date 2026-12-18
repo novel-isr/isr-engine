@@ -11,12 +11,11 @@
 使用 Node.js 24.15.0。在仓库根目录先运行 `pnpm install --frozen-lockfile && pnpm build`，再进入示例目录。
 
 ```bash
-npm install
-npm run dev
-npm run build
-npm start
+pnpm dev
+pnpm build
+pnpm start
 ```
 
 默认地址为 `http://localhost:3000`。独立使用时，将 `isr-engine` 的
-`file:../..` 换成 npmjs 版本。本仓库的 CI 会用待验证的 npm 压缩包安装本例，
+`workspace:*` 换成 npmjs 版本。本仓库的 CI 会用待验证的 npm 压缩包安装本例，
 并验证生产路由和 HTML 标题。

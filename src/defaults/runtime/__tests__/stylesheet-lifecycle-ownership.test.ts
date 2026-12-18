@@ -38,17 +38,18 @@ describe('stylesheet lifecycle ownership', () => {
     expect(packageJson.dependencies['rsc-html-stream']).toMatch(/^0\.0\.\d+$/);
     expect(packageJson.peerDependencies).not.toHaveProperty('react-server-dom-webpack');
     expect(packageJson.peerDependencies).not.toHaveProperty('rsc-html-stream');
-    expect(packageJson.dependencies['@vitejs/plugin-rsc']).toBe('0.5.40');
-    const pluginDir = dirname(
-      createRequire(import.meta.url).resolve('@vitejs/plugin-rsc/package.json')
-    );
+    const expectedPlugin = packageJson.dependencies['@vitejs/plugin-rsc'];
+    expect(expectedPlugin).toMatch(/^\d+\.\d+\.\d+$/);
+    const pluginPath = createRequire(import.meta.url).resolve('@vitejs/plugin-rsc/package.json');
+    expect(JSON.parse(readFileSync(pluginPath, 'utf8')).version).toBe(expectedPlugin);
+    const pluginDir = dirname(pluginPath);
     const flightManifest = JSON.parse(
       readFileSync(resolve(pluginDir, 'dist/vendor/react-server-dom/package.json'), 'utf8')
     );
     expect(flightManifest.version).toBe(reactWithStyleHintFix);
   });
 
-  it('uses the declared exact Vite peer in the workspace and runnable apps', () => {
+  it('installs the engine peers at their declared versions in every runnable app', () => {
     const packageJson = JSON.parse(source('package.json'));
     expect(packageJson.peerDependencies.vite).toMatch(/^\d+\.\d+\.\d+$/);
     for (const manifest of [
@@ -58,9 +59,15 @@ describe('stylesheet lifecycle ownership', () => {
       'e2e/production/package.json',
       'examples/hello-world/package.json',
     ]) {
-      expect(JSON.parse(source(manifest)).devDependencies.vite, manifest).toBe(
-        packageJson.peerDependencies.vite
-      );
+      const app = JSON.parse(source(manifest));
+      const requireFromApp = createRequire(resolve(root, manifest));
+      for (const [name, version] of Object.entries(packageJson.peerDependencies)) {
+        const declared = app.devDependencies[name] ?? app.dependencies[name];
+        expect(declared, `${manifest}: ${name}`).toBe(version);
+        expect(requireFromApp(`${name}/package.json`).version, `${manifest}: ${name}`).toBe(
+          version
+        );
+      }
     }
   });
 

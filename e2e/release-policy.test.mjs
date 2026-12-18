@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { access, readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { analyzeCommits } from '@semantic-release/commit-analyzer';
 import config from '../release.config.mjs';
@@ -40,4 +42,19 @@ test('main publishes the unscoped package to the public registry', async () => {
   });
   const nodeVersion = await readFile(new URL('../.nvmrc', import.meta.url), 'utf8');
   assert.equal(pkg.engines.node, nodeVersion.trim());
+});
+
+test('all runnable apps use the audited workspace lockfile', async () => {
+  const pnpm = process.env.npm_execpath;
+  assert.ok(pnpm, 'Run the release checks with pnpm test:release');
+  const projects = JSON.parse(
+    execFileSync(process.execPath, [pnpm, 'list', '-r', '--depth=-1', '--json'], {
+      encoding: 'utf8',
+    })
+  );
+  const paths = new Set(projects.map(project => resolve(project.path)));
+  for (const app of ['bench/app', 'examples/hello-world', 'e2e/production', 'e2e/dev-css-lifecycle']) {
+    assert.ok(paths.has(resolve(app)), `${app} must be included in workspace installs and audits`);
+    await assert.rejects(access(resolve(app, 'pnpm-lock.yaml')), { code: 'ENOENT' });
+  }
 });

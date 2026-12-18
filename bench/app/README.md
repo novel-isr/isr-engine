@@ -25,8 +25,9 @@
 ## 用法（CI 自动跑；手动也能跑）
 
 ```bash
+pnpm install --frozen-lockfile
+pnpm run build
 cd bench/app
-pnpm install --no-frozen-lockfile
 pnpm run build
 PORT=3000 pnpm start
 # 另一终端
