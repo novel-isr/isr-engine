@@ -136,7 +136,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",
-    "@semantic-release/exec": "7.1.0",
+    "@semantic-release/exec": "8.0.0",
     "@types/compression": "^1.7.5",
     "@types/css-tree": "^3.2.0",
     "@types/express": "^5.0.0",
